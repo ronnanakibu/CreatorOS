@@ -7,7 +7,7 @@ Verifies the backup's SHA-256 manifest BEFORE stopping Creator OS, requires expl
 stops the running service, restores into `/app/.data` while preserving the `.pre-restore-*` snapshot,
 restarts the service if it was running, and verifies `/readyz` returns `ready: true`.
 #>
-[CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'High')]
+[CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'Medium')]
 param(
   [Parameter(Mandatory = $true)]
   [string]$BackupName,
