@@ -322,7 +322,7 @@ test('v2.4 Security Config: fail-closed secrets, HTTPS APP_URL, DATA_DIR, deferr
 // 2. RBAC, LOG REDACTION, CSP, RATE LIMITER FAIL-SAFE, STORAGE SYMLINK SAFETY
 // ============================================================================
 
-test('v2.4 Hardening: ADMIN peer/self lock, log redaction, CSP without unsafe-inline, fail-safe rate limiter & symlink block', async () => {
+test('v2.4 Hardening: ADMIN peer/self lock, log redaction, CSP without unsafe-inline, fail-safe rate limiter & symlink block', async (t) => {
   // ADMIN cannot demote/modify/remove peer ADMIN or self
   assert.equal(
     evaluateMemberRoleChange({
@@ -432,17 +432,41 @@ test('v2.4 Hardening: ADMIN peer/self lock, log redaction, CSP without unsafe-in
     setRateLimitStore(new InMemoryRateLimitStore());
   }
 
-  // Symlink escape blocked in private storage
-  const storageRoot = path.join(tempDataDir, 'storage');
-  fs.mkdirSync(path.join(storageRoot, 'ws_sym'), { recursive: true });
-  const outsideFile = path.join(tempRoot, 'outside-secret.txt');
-  fs.writeFileSync(outsideFile, 'secret', 'utf8');
-  const symlinkPath = path.join(storageRoot, 'ws_sym', 'escape.mp4');
-  fs.symlinkSync(outsideFile, symlinkPath);
-  assert.throws(() => resolveSafeStoragePath('ws_sym/escape.mp4'), /SYMLINK_ESCAPE_BLOCKED/);
+  // Path traversal & null-byte escape blocked in private storage
   assert.throws(() => resolveSafeStoragePath('/etc/passwd'), /PATH_TRAVERSAL_BLOCKED/);
   assert.throws(() => resolveSafeStoragePath('ws_sym/bad\0.mp4'), /PATH_TRAVERSAL_BLOCKED/);
-  fs.unlinkSync(symlinkPath);
+
+  // Symlink escape blocked in private storage (platform-aware setup on Windows)
+  await t.test('blocks symlink escape in private storage', (subT) => {
+    const storageRoot = path.join(tempDataDir, 'storage');
+    fs.mkdirSync(path.join(storageRoot, 'ws_sym'), { recursive: true });
+    const outsideFile = path.join(tempRoot, 'outside-secret.txt');
+    fs.writeFileSync(outsideFile, 'secret', 'utf8');
+    const symlinkPath = path.join(storageRoot, 'ws_sym', 'escape.mp4');
+
+    if (process.platform === 'win32') {
+      try {
+        fs.symlinkSync(outsideFile, symlinkPath);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        assert.equal(code, 'EPERM', `Unexpected Windows symlink error code: ${code}`);
+        subT.skip(
+          'ENVIRONMENT_BLOCKED: Windows symlink creation requires Administrator or Developer Mode (EPERM)'
+        );
+        return;
+      }
+    } else {
+      fs.symlinkSync(outsideFile, symlinkPath);
+    }
+
+    try {
+      assert.throws(() => resolveSafeStoragePath('ws_sym/escape.mp4'), /SYMLINK_ESCAPE_BLOCKED/);
+    } finally {
+      if (fs.existsSync(symlinkPath)) {
+        fs.unlinkSync(symlinkPath);
+      }
+    }
+  });
 });
 
 // ============================================================================
