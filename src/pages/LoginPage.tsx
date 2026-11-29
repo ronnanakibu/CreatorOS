@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { ArrowRight, CheckCircle2, Lock, ShieldCheck } from 'lucide-react';
+import { ArrowRight, CheckCircle2, Eye, EyeOff, Lock, ShieldCheck } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { ApiError, buildApiUrl } from '../lib/api';
 
@@ -21,6 +21,7 @@ export function LoginPage() {
   const [mode, setMode] = useState<'login' | 'register'>('register');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [displayName, setDisplayName] = useState('');
   const [workspaceName, setWorkspaceName] = useState('');
   const [busy, setBusy] = useState(false);
@@ -255,25 +256,35 @@ export function LoginPage() {
               <label htmlFor="password" className="block text-xs font-medium text-[#A0AAB7] mb-1.5">
                 Password
               </label>
-              <input
-                id="password"
-                type="password"
-                required
-                minLength={mode === 'register' && authConfig.registrationEnabled ? 8 : 1}
-                autoComplete={
-                  mode === 'register' && authConfig.registrationEnabled
-                    ? 'new-password'
-                    : 'current-password'
-                }
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder={
-                  mode === 'register' && authConfig.registrationEnabled
-                    ? 'Minimum 8 characters'
-                    : 'Enter password'
-                }
-                className="w-full px-3.5 py-2.5 rounded-lg bg-[#151A22] border border-[#2A3340] text-sm text-[#F3F5F7] placeholder:text-[#707C8C]"
-              />
+              <div className="relative">
+                <input
+                  id="password"
+                  type={showPassword ? 'text' : 'password'}
+                  required
+                  minLength={mode === 'register' && authConfig.registrationEnabled ? 8 : 1}
+                  autoComplete={
+                    mode === 'register' && authConfig.registrationEnabled
+                      ? 'new-password'
+                      : 'current-password'
+                  }
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder={
+                    mode === 'register' && authConfig.registrationEnabled
+                      ? 'Minimum 8 characters'
+                      : 'Enter password'
+                  }
+                  className="w-full px-3.5 py-2.5 pr-10 rounded-lg bg-[#151A22] border border-[#2A3340] text-sm text-[#F3F5F7] placeholder:text-[#707C8C]"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((prev) => !prev)}
+                  aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  className="absolute inset-y-0 right-0 flex items-center px-3 text-[#8E99A8] hover:text-[#F3F5F7] focus:outline-none"
+                >
+                  {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
             </div>
 
             <button
