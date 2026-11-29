@@ -1,0 +1,44 @@
+services:
+  creator-os:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: creator-os:2.4-personal
+    container_name: creator-os
+    restart: unless-stopped
+    env_file:
+      - .env.production
+    environment:
+      NODE_ENV: production
+      PORT: "8080"
+      DATA_DIR: /app/.data
+      PERSISTENCE_DRIVER: json
+      OBJECT_STORAGE_DRIVER: local
+      WORKER_DISPATCH_MODE: local
+      REGISTRATION_MODE: disabled
+      DEMO_ACCESS_ENABLED: "false"
+      AI_PROVIDER_ENABLED: "false"
+      AI_GLOBAL_KILL_SWITCH: "true"
+    # Bind strictly to localhost so an HTTPS reverse proxy (Caddy/Nginx/Cloudflare Tunnel/Tailscale) terminates TLS
+    ports:
+      - "127.0.0.1:3000:8080"
+    volumes:
+      - creator_os_data:/app/.data
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "bun",
+          "-e",
+          "fetch('http://127.0.0.1:8080/ready').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+volumes:
+  creator_os_data:
+    name: creator_os_data

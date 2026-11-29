@@ -178,7 +178,7 @@ export function AppShell({ breadcrumbs, primaryAction, children }: AppShellProps
           <Link to="/overview" className="font-display font-semibold tracking-tight text-base text-[#F3F5F7]">
             Creator OS
           </Link>
-          <span className="text-[10px] font-mono text-[#707C8C]">v2.2</span>
+          <span className="text-[10px] font-mono text-[#707C8C]">v2.3</span>
         </div>
 
         {/* Workspace Context / Switcher */}

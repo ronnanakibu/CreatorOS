@@ -1,14 +1,19 @@
+import crypto from 'node:crypto';
 import type {
+  AnalyticsProvenance,
   AnalyticsSnapshot,
   CommentRecord,
   ContentProject,
   IntelligenceRecommendation,
+  MetricKey,
+  NormalizedMetricFact,
   PlatformKey,
   PublishJob,
+  RawAnalyticsBatch,
   ResearchClaim,
   ScriptVersion,
 } from '../../shared/domain';
-import { newId } from '../store/repository';
+import { type DatabaseState, newId } from '../store/repository';
 
 export type EngagementFormulaId = 'ALL_INTERACTIONS_PER_VIEW' | 'LIKES_COMMENTS_PER_VIEW';
 
@@ -22,9 +27,104 @@ export interface NormalizedMetricSummary {
   totalSaves: number | null;
   engagementRatePct: number | null;
   snapshotCount: number;
+  deduplicatedPostCount: number;
   provenances: string[];
   latestObservedAt: string | null;
   caveat: string;
+}
+
+export interface AnalyticsImportRowError {
+  rowNumber: number;
+  reason: string;
+}
+
+export interface AnalyticsIngestionResult {
+  batches: RawAnalyticsBatch[];
+  factsAdded: NormalizedMetricFact[];
+  snapshotsAdded: AnalyticsSnapshot[];
+  deduplicatedCount: number;
+  rowErrors: AnalyticsImportRowError[];
+}
+
+const VALID_PLATFORMS = new Set<PlatformKey>(['youtube', 'instagram', 'tiktok']);
+
+const METRIC_KEYS: Array<{ key: MetricKey; unit: 'count' | 'seconds' }> = [
+  { key: 'views', unit: 'count' },
+  { key: 'impressions', unit: 'count' },
+  { key: 'reach', unit: 'count' },
+  { key: 'likes', unit: 'count' },
+  { key: 'comments', unit: 'count' },
+  { key: 'shares', unit: 'count' },
+  { key: 'saves', unit: 'count' },
+  { key: 'followersDelta', unit: 'count' },
+  { key: 'avgViewDurationSec', unit: 'seconds' },
+];
+
+/**
+ * RFC 4180-compliant CSV parser (ANALYTICS-01):
+ * Supports UTF-8 BOM, quoted fields, escaped quotes (""), embedded commas,
+ * embedded newlines inside quotes, and both CRLF and LF line endings.
+ */
+export function parseRfc4180Csv(rawContent: string): string[][] {
+  const input = rawContent.replace(/^\uFEFF/, '');
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let field = '';
+  let inQuotes = false;
+
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (input[i + 1] === '"') {
+          field += '"';
+          i += 1;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        field += ch;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      if (field.length === 0) {
+        inQuotes = true;
+      } else {
+        field += ch;
+      }
+    } else if (ch === ',') {
+      row.push(field);
+      field = '';
+    } else if (ch === '\r') {
+      if (input[i + 1] === '\n') {
+        i += 1;
+      }
+      row.push(field);
+      rows.push(row);
+      row = [];
+      field = '';
+    } else if (ch === '\n') {
+      row.push(field);
+      rows.push(row);
+      row = [];
+      field = '';
+    } else {
+      field += ch;
+    }
+  }
+
+  if (inQuotes) {
+    throw new Error('Malformed CSV: unclosed quoted field.');
+  }
+
+  if (field.length > 0 || row.length > 0) {
+    row.push(field);
+    rows.push(row);
+  }
+
+  return rows.filter((r) => r.some((cell) => cell.trim() !== ''));
 }
 
 function sumNullable(values: Array<number | null>): number | null {
@@ -34,8 +134,11 @@ function sumNullable(values: Array<number | null>): number | null {
 }
 
 /**
- * Normalizes analytics snapshots while strictly distinguishing 0 from null (unavailable)
- * and explicitly documenting the engagement rate formula and cross-platform caveats.
+ * Normalizes analytics snapshots while strictly:
+ * - distinguishing 0 from null (unavailable)
+ * - taking the LATEST observation per post for CUMULATIVE snapshots so re-imports or daily
+ *   lifetime snapshots are NEVER double-counted (ANALYTICS-02)
+ * - summing DELTA snapshots across distinct periods
  */
 export function summarizeAnalyticsSnapshots(
   snapshots: AnalyticsSnapshot[],
@@ -61,17 +164,41 @@ export function summarizeAnalyticsSnapshots(
       totalSaves: null,
       engagementRatePct: null,
       snapshotCount: 0,
+      deduplicatedPostCount: 0,
       provenances: [],
       latestObservedAt: null,
       caveat: 'No analytics snapshots exist for this filter. Connect official APIs or import labeled CSV/JSON exports.',
     };
   }
 
-  const totalViews = sumNullable(filtered.map((s) => s.metrics.views));
-  const totalLikes = sumNullable(filtered.map((s) => s.metrics.likes));
-  const totalComments = sumNullable(filtered.map((s) => s.metrics.comments));
-  const totalShares = sumNullable(filtered.map((s) => s.metrics.shares));
-  const totalSaves = sumNullable(filtered.map((s) => s.metrics.saves));
+  // Collapse CUMULATIVE snapshots to latest observation per (platform, externalPostId || postTitle)
+  const effectiveSnapshots: AnalyticsSnapshot[] = [];
+  const latestCumulativeByPost = new Map<string, AnalyticsSnapshot>();
+
+  for (const snap of filtered) {
+    const mode = snap.aggregationType || 'CUMULATIVE';
+    if (mode === 'DELTA') {
+      effectiveSnapshots.push(snap);
+      continue;
+    }
+    const postKey = `${snap.platform}:${(snap.externalPostId || snap.postTitle).trim().toLowerCase()}`;
+    const prior = latestCumulativeByPost.get(postKey);
+    if (
+      !prior ||
+      snap.periodEnd > prior.periodEnd ||
+      (snap.periodEnd === prior.periodEnd && snap.observedAt > prior.observedAt)
+    ) {
+      latestCumulativeByPost.set(postKey, snap);
+    }
+  }
+
+  effectiveSnapshots.push(...latestCumulativeByPost.values());
+
+  const totalViews = sumNullable(effectiveSnapshots.map((s) => s.metrics.views));
+  const totalLikes = sumNullable(effectiveSnapshots.map((s) => s.metrics.likes));
+  const totalComments = sumNullable(effectiveSnapshots.map((s) => s.metrics.comments));
+  const totalShares = sumNullable(effectiveSnapshots.map((s) => s.metrics.shares));
+  const totalSaves = sumNullable(effectiveSnapshots.map((s) => s.metrics.saves));
 
   let engagementRatePct: number | null = null;
   if (totalViews !== null && totalViews > 0) {
@@ -89,8 +216,8 @@ export function summarizeAnalyticsSnapshots(
 
   const caveat =
     platformFilter === 'all'
-      ? 'Cross-platform totals combine raw platform counts whose view/impression definitions differ by platform. Inspect per-platform series for apples-to-apples comparisons.'
-      : `Metrics reflect ${platformFilter} source definitions (${provenances.join(', ')}). Missing fields remain null rather than 0.`;
+      ? 'Cross-platform totals use latest cumulative snapshot per post (preventing double-counting) and combine raw platform counts whose view/impression definitions differ by platform.'
+      : `Metrics reflect ${platformFilter} source definitions (${provenances.join(', ')}), using latest cumulative count per post. Missing fields remain null rather than 0.`;
 
   return {
     formulaId,
@@ -102,15 +229,220 @@ export function summarizeAnalyticsSnapshots(
     totalSaves,
     engagementRatePct,
     snapshotCount: filtered.length,
+    deduplicatedPostCount: effectiveSnapshots.length,
     provenances,
     latestObservedAt,
     caveat,
   };
 }
 
+function buildSnapshotDedupeKey(snap: {
+  platform: PlatformKey;
+  externalPostId: string | null;
+  postTitle: string;
+  periodStart: string;
+  periodEnd: string;
+  provenance: AnalyticsProvenance;
+  aggregationType: 'CUMULATIVE' | 'DELTA';
+}): string {
+  const entityKey = (snap.externalPostId || snap.postTitle).trim().toLowerCase();
+  return [
+    snap.platform,
+    entityKey,
+    snap.periodStart,
+    snap.periodEnd,
+    snap.provenance,
+    snap.aggregationType,
+  ].join('|');
+}
+
+function toNullableMetricNumber(val: unknown): { value: number | null; invalid: boolean } {
+  if (val === undefined || val === null) return { value: null, invalid: false };
+  const s = String(val).trim();
+  if (s === '' || s.toLowerCase() === 'null' || s.toLowerCase() === 'n/a') {
+    return { value: null, invalid: false };
+  }
+  const n = Number(s);
+  if (!Number.isFinite(n) || n < 0) {
+    return { value: null, invalid: true };
+  }
+  return { value: Math.round(n), invalid: false };
+}
+
 /**
- * Parses a simple CSV or JSON manual analytics import with strict MANUAL_IMPORT provenance.
- * Never masquerades imported rows as LIVE_OFFICIAL_API data.
+ * Parses CSV (RFC 4180) or JSON manual analytics imports with row-level diagnostics
+ * and strict MANUAL_IMPORT provenance (ANALYTICS-01, ANALYTICS-02).
+ */
+export function parseManualAnalyticsImportDetailed(input: {
+  workspaceId: string;
+  format: 'csv' | 'json';
+  content: string;
+  sourceLabel: string;
+}): {
+  snapshots: AnalyticsSnapshot[];
+  rowErrors: AnalyticsImportRowError[];
+  parsedRowCount: number;
+} {
+  const now = new Date().toISOString();
+  const rowErrors: AnalyticsImportRowError[] = [];
+  let rows: Array<{ rowNumber: number; data: Record<string, unknown> }> = [];
+
+  if (input.format === 'json') {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(input.content);
+    } catch {
+      throw new Error('Malformed JSON analytics import.');
+    }
+    if (!Array.isArray(parsed)) {
+      throw new Error('JSON analytics import must be an array of metric rows.');
+    }
+    rows = parsed.map((item, idx) => ({
+      rowNumber: idx + 1,
+      data: item && typeof item === 'object' ? (item as Record<string, unknown>) : {},
+    }));
+  } else {
+    const matrix = parseRfc4180Csv(input.content);
+    if (matrix.length < 2) {
+      throw new Error('CSV import must include a header row and at least one data row.');
+    }
+    const headers = matrix[0].map((h) => h.trim().toLowerCase().replace(/\s+/g, '_'));
+    for (let i = 1; i < matrix.length; i++) {
+      const cells = matrix[i];
+      const obj: Record<string, unknown> = {};
+      headers.forEach((h, colIdx) => {
+        obj[h] = cells[colIdx] !== undefined ? cells[colIdx].trim() : '';
+      });
+      rows.push({ rowNumber: i + 1, data: obj });
+    }
+  }
+
+  const snapshots: AnalyticsSnapshot[] = [];
+  for (const entry of rows.slice(0, 500)) {
+    const row = entry.data;
+    const platformRaw = String(row.platform || '').trim().toLowerCase() as PlatformKey;
+    if (!VALID_PLATFORMS.has(platformRaw)) {
+      rowErrors.push({
+        rowNumber: entry.rowNumber,
+        reason: `Unsupported or missing platform "${String(row.platform || '')}" (expected youtube, instagram, or tiktok).`,
+      });
+      continue;
+    }
+
+    const postTitle = String(row.title || row.posttitle || row.post_title || 'Imported Post')
+      .trim()
+      .slice(0, 140);
+    const rawPeriodEnd = String(row.date || row.periodend || row.period_end || now.slice(0, 10))
+      .trim()
+      .slice(0, 10);
+    const rawPeriodStart = String(row.periodstart || row.period_start || rawPeriodEnd)
+      .trim()
+      .slice(0, 10);
+
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(rawPeriodEnd)) {
+      rowErrors.push({
+        rowNumber: entry.rowNumber,
+        reason: `Invalid date "${rawPeriodEnd}" (expected YYYY-MM-DD).`,
+      });
+      continue;
+    }
+
+    const aggRaw = String(row.aggregationtype || row.aggregation_type || 'CUMULATIVE')
+      .trim()
+      .toUpperCase();
+    const aggregationType: 'CUMULATIVE' | 'DELTA' = aggRaw === 'DELTA' ? 'DELTA' : 'CUMULATIVE';
+
+    const views = toNullableMetricNumber(row.views);
+    const impressions = toNullableMetricNumber(row.impressions);
+    const reach = toNullableMetricNumber(row.reach);
+    const likes = toNullableMetricNumber(row.likes);
+    const comments = toNullableMetricNumber(row.comments);
+    const shares = toNullableMetricNumber(row.shares);
+    const saves = toNullableMetricNumber(row.saves);
+    const followersDelta = toNullableMetricNumber(row.followersdelta ?? row.followers_delta);
+    const avgViewDurationSec = toNullableMetricNumber(
+      row.avgviewdurationsec ?? row.avg_view_duration_sec
+    );
+
+    if (
+      views.invalid ||
+      impressions.invalid ||
+      reach.invalid ||
+      likes.invalid ||
+      comments.invalid ||
+      shares.invalid ||
+      saves.invalid ||
+      followersDelta.invalid ||
+      avgViewDurationSec.invalid
+    ) {
+      rowErrors.push({
+        rowNumber: entry.rowNumber,
+        reason: 'One or more numeric metric fields are negative or non-numeric.',
+      });
+      continue;
+    }
+
+    const externalPostId =
+      typeof row.externalpostid === 'string' && row.externalpostid.trim()
+        ? row.externalpostid.trim()
+        : typeof row.external_post_id === 'string' && row.external_post_id.trim()
+          ? row.external_post_id.trim()
+          : null;
+
+    const dedupeKey = buildSnapshotDedupeKey({
+      platform: platformRaw,
+      externalPostId,
+      postTitle,
+      periodStart: rawPeriodStart,
+      periodEnd: rawPeriodEnd,
+      provenance: 'MANUAL_IMPORT',
+      aggregationType,
+    });
+
+    snapshots.push({
+      id: newId('anl'),
+      workspaceId: input.workspaceId,
+      platform: platformRaw,
+      projectId: typeof row.projectid === 'string' && row.projectid ? row.projectid : null,
+      publishJobId: null,
+      externalPostId,
+      postTitle,
+      periodStart: rawPeriodStart,
+      periodEnd: rawPeriodEnd,
+      observedAt: now,
+      provenance: 'MANUAL_IMPORT',
+      sourceApi: `Manual Import (${input.sourceLabel.trim() || 'Creator Upload'})`,
+      sourceDefinition: 'User-imported CSV/JSON snapshot. Not verified by official platform API.',
+      freshness: 'MANUAL_IMPORT',
+      aggregationType,
+      dedupeKey,
+      metrics: {
+        views: views.value,
+        impressions: impressions.value,
+        reach: reach.value,
+        likes: likes.value,
+        comments: comments.value,
+        shares: shares.value,
+        saves: saves.value,
+        followersDelta: followersDelta.value,
+        avgViewDurationSec: avgViewDurationSec.value,
+      },
+    });
+  }
+
+  if (snapshots.length === 0) {
+    throw new Error(
+      rowErrors.length > 0
+        ? `No valid rows imported (${rowErrors[0].reason})`
+        : 'No valid rows found. Each row must specify platform (youtube, instagram, or tiktok).'
+    );
+  }
+
+  return { snapshots, rowErrors, parsedRowCount: rows.length };
+}
+
+/**
+ * Backward-compatible wrapper returning parsed snapshots array.
  */
 export function parseManualAnalyticsImport(input: {
   workspaceId: string;
@@ -118,79 +450,147 @@ export function parseManualAnalyticsImport(input: {
   content: string;
   sourceLabel: string;
 }): AnalyticsSnapshot[] {
+  return parseManualAnalyticsImportDetailed(input).snapshots;
+}
+
+/**
+ * Persists BOTH immutable `RawAnalyticsBatch` AND deduplicated `NormalizedMetricFact` rows
+ * alongside derived `AnalyticsSnapshot` records (ANALYTICS-02).
+ */
+export function persistAnalyticsBatch(params: {
+  state: DatabaseState;
+  workspaceId: string;
+  platform?: PlatformKey;
+  provenance: AnalyticsProvenance;
+  sourceApi: string;
+  sourceVersion: string;
+  importedBy: string;
+  rawPayload: unknown;
+  snapshots: AnalyticsSnapshot[];
+  rowErrors?: AnalyticsImportRowError[];
+}): AnalyticsIngestionResult {
   const now = new Date().toISOString();
-  const validPlatforms = new Set<PlatformKey>(['youtube', 'instagram', 'tiktok']);
-  const toNullableInt = (val: unknown): number | null => {
-    if (val === undefined || val === null || val === '') return null;
-    const n = Number(val);
-    return Number.isFinite(n) && n >= 0 ? Math.round(n) : null;
+  const rowErrors = params.rowErrors || [];
+  const byPlatform = new Map<PlatformKey, AnalyticsSnapshot[]>();
+
+  for (const snap of params.snapshots) {
+    const list = byPlatform.get(snap.platform) || [];
+    list.push(snap);
+    byPlatform.set(snap.platform, list);
+  }
+
+  const batches: RawAnalyticsBatch[] = [];
+  const factsAdded: NormalizedMetricFact[] = [];
+  const snapshotsAdded: AnalyticsSnapshot[] = [];
+  let deduplicatedCount = 0;
+
+  const existingSnapshotKeys = new Set(
+    params.state.analyticsSnapshots
+      .filter((s) => s.workspaceId === params.workspaceId && s.dedupeKey)
+      .map((s) => s.dedupeKey!)
+  );
+  const existingFactKeys = new Set(
+    params.state.normalizedMetrics
+      .filter((m) => m.workspaceId === params.workspaceId)
+      .map((m) => m.dedupeKey)
+  );
+
+  for (const [platform, platformSnapshots] of byPlatform.entries()) {
+    const batchId = newId('anbatch');
+    const checksumSha256 = crypto
+      .createHash('sha256')
+      .update(JSON.stringify({ platform, rawPayload: params.rawPayload }))
+      .digest('hex');
+
+    const batch: RawAnalyticsBatch = {
+      id: batchId,
+      workspaceId: params.workspaceId,
+      platform,
+      provenance: params.provenance,
+      sourceApi: params.sourceApi,
+      sourceVersion: params.sourceVersion,
+      checksumSha256,
+      importedBy: params.importedBy,
+      importedAt: now,
+      recordCount: platformSnapshots.length,
+      rejectedCount: rowErrors.length,
+      payloadSummary: `${platformSnapshots.length} row(s) ingested via ${params.sourceApi} (${params.provenance})`,
+      rawPayload: params.rawPayload,
+    };
+
+    params.state.rawAnalyticsBatches.unshift(batch);
+    batches.push(batch);
+
+    for (const snap of platformSnapshots) {
+      const aggregationType = snap.aggregationType || 'CUMULATIVE';
+      const snapDedupeKey =
+        snap.dedupeKey ||
+        buildSnapshotDedupeKey({
+          platform: snap.platform,
+          externalPostId: snap.externalPostId,
+          postTitle: snap.postTitle,
+          periodStart: snap.periodStart,
+          periodEnd: snap.periodEnd,
+          provenance: snap.provenance,
+          aggregationType,
+        });
+
+      const enrichedSnap: AnalyticsSnapshot = {
+        ...snap,
+        batchId,
+        aggregationType,
+        dedupeKey: snapDedupeKey,
+      };
+
+      if (existingSnapshotKeys.has(snapDedupeKey)) {
+        deduplicatedCount += 1;
+      } else {
+        existingSnapshotKeys.add(snapDedupeKey);
+        params.state.analyticsSnapshots.unshift(enrichedSnap);
+        snapshotsAdded.push(enrichedSnap);
+      }
+
+      for (const { key, unit } of METRIC_KEYS) {
+        const val = snap.metrics[key];
+        const factDedupeKey = `${snapDedupeKey}:${key}`;
+        if (existingFactKeys.has(factDedupeKey)) {
+          continue;
+        }
+        existingFactKeys.add(factDedupeKey);
+        const fact: NormalizedMetricFact = {
+          id: newId('mfact'),
+          workspaceId: params.workspaceId,
+          batchId,
+          platform: snap.platform,
+          projectId: snap.projectId,
+          publishJobId: snap.publishJobId,
+          externalPostId: snap.externalPostId,
+          postTitle: snap.postTitle,
+          metricKey: key,
+          value: val,
+          unit,
+          periodStart: snap.periodStart,
+          periodEnd: snap.periodEnd,
+          aggregationType,
+          observedAt: snap.observedAt,
+          provenance: snap.provenance,
+          sourceApi: snap.sourceApi,
+          sourceDefinition: snap.sourceDefinition,
+          dedupeKey: factDedupeKey,
+        };
+        params.state.normalizedMetrics.unshift(fact);
+        factsAdded.push(fact);
+      }
+    }
+  }
+
+  return {
+    batches,
+    factsAdded,
+    snapshotsAdded,
+    deduplicatedCount,
+    rowErrors,
   };
-
-  let rows: Array<Record<string, unknown>> = [];
-  if (input.format === 'json') {
-    const parsed = JSON.parse(input.content);
-    if (!Array.isArray(parsed)) {
-      throw new Error('JSON analytics import must be an array of metric rows.');
-    }
-    rows = parsed;
-  } else {
-    const lines = input.content
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter(Boolean);
-    if (lines.length < 2) {
-      throw new Error('CSV import must include a header row and at least one data row.');
-    }
-    const headers = lines[0].split(',').map((h) => h.trim().toLowerCase());
-    for (const line of lines.slice(1)) {
-      const cells = line.split(',').map((c) => c.trim());
-      const obj: Record<string, unknown> = {};
-      headers.forEach((h, i) => {
-        obj[h] = cells[i] ?? '';
-      });
-      rows.push(obj);
-    }
-  }
-
-  const snapshots: AnalyticsSnapshot[] = [];
-  for (const row of rows.slice(0, 500)) {
-    const platformRaw = String(row.platform || '').toLowerCase() as PlatformKey;
-    if (!validPlatforms.has(platformRaw)) continue;
-    const postTitle = String(row.title || row.posttitle || row.post_title || 'Imported Post').slice(0, 140);
-    const periodDate = String(row.date || row.periodend || row.period_end || now.slice(0, 10)).slice(0, 10);
-    snapshots.push({
-      id: newId('anl'),
-      workspaceId: input.workspaceId,
-      platform: platformRaw,
-      projectId: typeof row.projectid === 'string' && row.projectid ? row.projectid : null,
-      publishJobId: null,
-      externalPostId: typeof row.externalpostid === 'string' ? row.externalpostid : null,
-      postTitle,
-      periodStart: periodDate,
-      periodEnd: periodDate,
-      observedAt: now,
-      provenance: 'MANUAL_IMPORT',
-      sourceApi: `Manual Import (${input.sourceLabel.trim() || 'Creator Upload'})`,
-      sourceDefinition: 'User-imported CSV/JSON snapshot. Not verified by official platform API.',
-      freshness: 'MANUAL_IMPORT',
-      metrics: {
-        views: toNullableInt(row.views),
-        impressions: toNullableInt(row.impressions),
-        reach: toNullableInt(row.reach),
-        likes: toNullableInt(row.likes),
-        comments: toNullableInt(row.comments),
-        shares: toNullableInt(row.shares),
-        saves: toNullableInt(row.saves),
-        followersDelta: toNullableInt(row.followersdelta ?? row.followers_delta),
-        avgViewDurationSec: toNullableInt(row.avgviewdurationsec ?? row.avg_view_duration_sec),
-      },
-    });
-  }
-
-  if (snapshots.length === 0) {
-    throw new Error('No valid rows found. Each row must specify platform (youtube, instagram, or tiktok).');
-  }
-  return snapshots;
 }
 
 /**
@@ -209,7 +609,9 @@ export function buildDeterministicIntelligence(params: {
   const period = 'Workspace all-time persisted records';
 
   // 1. Research verification readiness
-  const unverifiedClaims = params.claims.filter((c) => c.verificationStatus === 'UNVERIFIED' || c.verificationStatus === 'DISPUTED');
+  const unverifiedClaims = params.claims.filter(
+    (c) => c.verificationStatus === 'UNVERIFIED' || c.verificationStatus === 'DISPUTED'
+  );
   if (params.claims.length > 0 && unverifiedClaims.length > 0) {
     const topProjectId = unverifiedClaims[0].projectId;
     recs.push({

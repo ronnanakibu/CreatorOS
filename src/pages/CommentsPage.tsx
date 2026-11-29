@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { AlertCircle, CheckCircle2, Lock, MessageSquare, Send } from 'lucide-react';
+import { AlertCircle, CheckCircle2, Lock, MessageSquare, RefreshCw, Save, Send } from 'lucide-react';
 import type {
   CommentRecord,
+  CommentStatus,
   PlatformIntegrationSnapshot,
   PlatformKey,
 } from '../../shared/domain';
@@ -16,13 +17,25 @@ interface CommentsResponse {
   platforms: PlatformIntegrationSnapshot[];
 }
 
+const STATUS_STYLE: Record<CommentStatus, string> = {
+  UNANSWERED: 'text-[#F59E0B]',
+  DRAFT_SAVED: 'text-[#60A5FA]',
+  QUEUED: 'text-[#C4B5FD]',
+  SENDING: 'text-[#C4B5FD]',
+  REPLIED: 'text-[#C8F36A]',
+  FAILED: 'text-[#FCA5A5]',
+  UNSUPPORTED: 'text-[#F87171]',
+  HIDDEN: 'text-[#707C8C]',
+};
+
 export function CommentsPage() {
   const { activeWorkspace } = useAuth();
   const [data, setData] = useState<CommentsResponse | null>(null);
   const [platformFilter, setPlatformFilter] = useState<'all' | PlatformKey>('all');
-  const [statusFilter, setStatusFilter] = useState<'all' | 'UNANSWERED' | 'REPLIED'>('all');
+  const [statusFilter, setStatusFilter] = useState<'all' | CommentStatus>('all');
   const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
   const [submittingId, setSubmittingId] = useState<string | null>(null);
+  const [syncing, setSyncing] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -43,25 +56,73 @@ export function CommentsPage() {
     void loadComments();
   }, [loadComments]);
 
+  async function handleSyncComments() {
+    if (!activeWorkspace) return;
+    setSyncing(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await apiRequest<{
+        queued: boolean;
+        jobs: Array<{ id: string; platform: string }>;
+        skippedPlatforms?: Array<{ platform: string; reason: string }>;
+      }>(`/workspaces/${activeWorkspace.id}/comments/sync`, { method: 'POST' });
+      const platformsList = res.jobs.map((j) => j.platform).join(', ');
+      setNotice(`Queued live comment sync for: ${platformsList || 'connected platforms'}.`);
+      await loadComments();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Unable to sync comments.');
+    } finally {
+      setSyncing(false);
+    }
+  }
+
+  async function handleSaveDraft(comment: CommentRecord) {
+    if (!activeWorkspace) return;
+    const replyDraft = (replyDrafts[comment.id] || '').trim();
+    if (!replyDraft) return;
+    setSubmittingId(comment.id);
+    setError(null);
+    setNotice(null);
+    try {
+      await apiRequest(`/workspaces/${activeWorkspace.id}/comments/${comment.id}/draft`, {
+        method: 'POST',
+        body: { replyDraft },
+      });
+      setNotice(`Saved reply draft locally (DRAFT_SAVED) — not yet posted to ${comment.platform}.`);
+      await loadComments();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Unable to save reply draft.');
+    } finally {
+      setSubmittingId(null);
+    }
+  }
+
   async function handleReply(comment: CommentRecord) {
     if (!activeWorkspace) return;
-    const replyText = (replyDrafts[comment.id] || '').trim();
+    const replyText = (replyDrafts[comment.id] || comment.replyDraft || '').trim();
     if (!replyText) return;
     setSubmittingId(comment.id);
     setError(null);
     setNotice(null);
     try {
-      const res = await apiRequest<{ comment: CommentRecord; note?: string }>(
-        `/workspaces/${activeWorkspace.id}/comments/${comment.id}/reply`,
-        {
-          method: 'POST',
-          body: {
-            replyText,
-            userConfirmedReply: true,
-          },
-        }
+      const res = await apiRequest<{
+        comment: CommentRecord;
+        queued?: boolean;
+        note?: string;
+      }>(`/workspaces/${activeWorkspace.id}/comments/${comment.id}/reply`, {
+        method: 'POST',
+        body: {
+          replyText,
+          userConfirmedReply: true,
+        },
+      });
+      setNotice(
+        res.note ||
+          (res.queued
+            ? `Queued official ${comment.platform} reply for worker execution (status: ${res.comment.status}). Marks REPLIED only after provider confirmation.`
+            : `Updated comment status to ${res.comment.status}.`)
       );
-      setNotice(res.note || `Confirmed reply saved for ${comment.platform} comment.`);
       setReplyDrafts((prev) => ({ ...prev, [comment.id]: '' }));
       await loadComments();
     } catch (err) {
@@ -80,7 +141,7 @@ export function CommentsPage() {
               Unified Comments Inbox
             </h1>
             <p className="mt-1 text-sm text-[#A0AAB7]">
-              Capability-aware audience inbox. Unsupported platform comment APIs (such as TikTok public creator APIs) are disclosed explicitly without scraping.
+              Capability-aware audience inbox. Drafts remain DRAFT_SAVED; replies mark REPLIED only after an official platform API confirms delivery.
             </p>
           </div>
 
@@ -99,13 +160,28 @@ export function CommentsPage() {
             <select
               aria-label="Filter comments by status"
               value={statusFilter}
-              onChange={(e) => setStatusFilter(e.target.value as 'all' | 'UNANSWERED' | 'REPLIED')}
+              onChange={(e) => setStatusFilter(e.target.value as 'all' | CommentStatus)}
               className="px-3 py-1.5 rounded-lg bg-[#151A22] border border-[#2A3340] text-xs text-[#F3F5F7]"
             >
               <option value="all">All Statuses</option>
               <option value="UNANSWERED">Unanswered</option>
-              <option value="REPLIED">Replied</option>
+              <option value="DRAFT_SAVED">Draft Saved</option>
+              <option value="QUEUED">Queued</option>
+              <option value="REPLIED">Replied (Confirmed)</option>
+              <option value="FAILED">Failed</option>
+              <option value="UNSUPPORTED">Unsupported</option>
             </select>
+            {!data?.isDemo && (
+              <button
+                type="button"
+                onClick={handleSyncComments}
+                disabled={syncing}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-[#151A22] border border-[#2A3340] text-[#F3F5F7] hover:border-[#8B7CFF] disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
+                <span>Sync Comments</span>
+              </button>
+            )}
           </div>
         </div>
 
@@ -164,7 +240,7 @@ export function CommentsPage() {
                 {data?.isDemo ? 'Isolated DEMO Comments Feed' : 'Synced Platform Comments'} ({data?.comments.length || 0})
               </h2>
               <p className="text-xs text-[#707C8C]">
-                All replies require explicit user confirmation before submission.
+                All official replies execute asynchronously via durable jobs and record provider confirmation IDs.
               </p>
             </div>
             <Link
@@ -200,7 +276,7 @@ export function CommentsPage() {
                     </div>
                     <div className="flex items-center gap-2 font-mono text-[11px]">
                       <span className="text-[#A0AAB7]">{comment.provenance}</span>
-                      <span className={comment.status === 'REPLIED' ? 'text-[#C8F36A]' : 'text-[#F59E0B]'}>
+                      <span className={STATUS_STYLE[comment.status] || 'text-[#F59E0B]'}>
                         {comment.status}
                       </span>
                     </div>
@@ -210,9 +286,17 @@ export function CommentsPage() {
 
                   {comment.replyDraft && (
                     <div className="p-3 rounded-lg bg-[#0D1015] border border-[#2A3340] text-xs space-y-1">
-                      <p className="text-[#C8F36A] font-medium">Confirmed Reply:</p>
+                      <p className={comment.status === 'REPLIED' ? 'text-[#C8F36A] font-medium' : 'text-[#60A5FA] font-medium'}>
+                        {comment.status === 'REPLIED'
+                          ? `Provider-Confirmed Reply${comment.providerReplyId ? ` (${comment.providerReplyId})` : ''}:`
+                          : `Saved Draft (${comment.status} — not confirmed on platform):`}
+                      </p>
                       <p className="text-[#A0AAB7]">{comment.replyDraft}</p>
                     </div>
+                  )}
+
+                  {comment.replyErrorMessage && (
+                    <p className="text-xs text-[#FCA5A5]">{comment.replyErrorMessage}</p>
                   )}
 
                   {comment.platform === 'tiktok' ? (
@@ -222,13 +306,22 @@ export function CommentsPage() {
                   ) : (
                     <div className="flex flex-col sm:flex-row gap-2">
                       <input
-                        value={replyDrafts[comment.id] || ''}
+                        value={replyDrafts[comment.id] ?? ''}
                         onChange={(e) =>
                           setReplyDrafts((prev) => ({ ...prev, [comment.id]: e.target.value }))
                         }
-                        placeholder="Write a reply (requires explicit confirmation)..."
+                        placeholder="Write a reply draft or send via official API..."
                         className="flex-1 px-3 py-2 rounded-lg bg-[#0D1015] border border-[#2A3340] text-xs text-[#F3F5F7]"
                       />
+                      <button
+                        type="button"
+                        disabled={submittingId === comment.id || !(replyDrafts[comment.id] || '').trim()}
+                        onClick={() => handleSaveDraft(comment)}
+                        className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-[#1B222D] border border-[#2A3340] text-[#F3F5F7] disabled:opacity-40 whitespace-nowrap"
+                      >
+                        <Save className="w-3.5 h-3.5" />
+                        <span>Save Draft</span>
+                      </button>
                       <button
                         type="button"
                         disabled={submittingId === comment.id || !(replyDrafts[comment.id] || '').trim()}
@@ -236,7 +329,7 @@ export function CommentsPage() {
                         className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-[#8B7CFF] text-[#0D1015] disabled:opacity-40 whitespace-nowrap"
                       >
                         <Send className="w-3.5 h-3.5" />
-                        <span>{submittingId === comment.id ? 'Sending…' : 'Confirm & Reply'}</span>
+                        <span>{submittingId === comment.id ? 'Queuing…' : 'Queue Official Reply'}</span>
                       </button>
                     </div>
                   )}

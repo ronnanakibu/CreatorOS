@@ -231,6 +231,8 @@ export const updateVariantSchema = z.object({
   approvalState: z.enum(['DRAFT', 'APPROVED']).optional(),
 });
 
+export const tiktokPublishModeSchema = z.enum(['DIRECT_POST', 'INBOX_UPLOAD']);
+
 export const createPublishJobSchema = z.object({
   projectId: z.string().min(1),
   platform: platformKeySchema,
@@ -238,7 +240,9 @@ export const createPublishJobSchema = z.object({
   assetId: z.string().nullable().default(null),
   variantId: z.string().nullable().default(null),
   plannedDate: z.string().nullable().default(null),
+  scheduledLocalTime: z.string().trim().max(40).nullable().optional(),
   timezone: z.string().trim().min(2).max(60).default('UTC'),
+  tiktokPublishMode: tiktokPublishModeSchema.nullable().optional(),
 });
 
 export const updatePublishJobSchema = z.object({
@@ -268,7 +272,9 @@ export const updatePublishJobSchema = z.object({
     ])
     .optional(),
   plannedDate: z.string().nullable().optional(),
+  scheduledLocalTime: z.string().trim().max(40).nullable().optional(),
   timezone: z.string().trim().min(2).max(60).optional(),
+  tiktokPublishMode: tiktokPublishModeSchema.nullable().optional(),
   confirmationNotes: z.string().max(1500).optional(),
 });
 
@@ -318,18 +324,42 @@ export const updateAssetSchema = z.object({
   platformTarget: z.enum(['youtube', 'instagram', 'tiktok', 'all']).optional(),
 });
 
+export const acceptInvitationSchema = z.object({
+  token: z.string().trim().min(16, 'Provide a valid invitation token').max(200),
+});
+
+export const transferOwnershipSchema = z.object({
+  targetUserId: z.string().trim().min(1).max(120),
+  confirmWorkspaceName: z.string().trim().min(1).max(120),
+});
+
 export const executeOfficialPublishSchema = z.object({
   userConfirmedLivePublish: z.literal(true),
   tiktokPrivacyLevel: z
     .enum(['PUBLIC_TO_EVERYONE', 'MUTUAL_FOLLOW_FRIENDS', 'SELF_ONLY'])
     .optional(),
+  tiktokPublishMode: tiktokPublishModeSchema.optional(),
   idempotencyKey: z.string().trim().min(4).max(120).optional(),
+  scheduledAt: z.string().trim().max(60).optional(),
+});
+
+export const batchExecuteOfficialPublishSchema = z.object({
+  publishJobIds: z.array(z.string().min(1)).min(1).max(20),
+  userConfirmedLivePublish: z.literal(true),
+  tiktokPrivacyLevel: z
+    .enum(['PUBLIC_TO_EVERYONE', 'MUTUAL_FOLLOW_FRIENDS', 'SELF_ONLY'])
+    .optional(),
+  tiktokPublishMode: tiktokPublishModeSchema.optional(),
 });
 
 export const manualAnalyticsImportSchema = z.object({
   format: z.enum(['csv', 'json']),
   sourceLabel: z.string().trim().min(2).max(120).default('Creator Manual Export'),
   content: z.string().min(5).max(500_000),
+});
+
+export const saveCommentDraftSchema = z.object({
+  replyDraft: z.string().trim().min(1).max(1000),
 });
 
 export const replyCommentSchema = z.object({

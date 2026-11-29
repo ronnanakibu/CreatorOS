@@ -1,34 +1,32 @@
-# Creator OS — Data Schema Migration & Integrity Guide (v1 → v2)
+# Creator OS — Data Persistence, Schema Migration & Backup Guide (v2.3)
 
-## 1. Backward-Compatible Upgrade Guarantee
-Creator OS v2.2 preserves all existing v2.1 workspace records (users, workspaces, ideas, research items, scripts, script versions, storyboards, uploaded assets, platform metadata variants, manual upload jobs, and audit logs) without destructive resets.
+## 1. Local & Production Storage Architecture
+Creator OS supports two persistence drivers and two binary object-storage drivers:
 
-## 2. Automated Pre-Migration Backup
-- Before upgrading an existing v1 store (`.data/store.json`), the migration engine (`server/store/migration.ts`) writes a timestamped JSON snapshot into `.data/backups/`.
-- For this workspace, the verified pre-v2.2 backup was saved at:
-  `.data/backups/pre_v22_store_20261127T001348Z.json`.
+| Layer | Local / Sandbox Default | Production Cloud Run Target |
+| :--- | :--- | :--- |
+| **Application State & Jobs** | `PERSISTENCE_DRIVER=json` (`$DATA_DIR/store.json`, schema v3, atomic temp-file rename) | `PERSISTENCE_DRIVER=postgres` (Cloud SQL PostgreSQL 16 via `DATABASE_URL` + `migrations/0001_initial_schema.sql` + `FOR UPDATE SKIP LOCKED`) |
+| **Private Media Binaries** | `OBJECT_STORAGE_DRIVER=local` (`$DATA_DIR/media/`, signed `/api/v1/assets/stream?token=...`) | `OBJECT_STORAGE_DRIVER=gcs` (`GCS_BUCKET`, private uniform bucket-level access, V4 signed URLs) |
 
-## 3. Schema v2 Additions (`shared/domain.ts`)
-Migrating from `schemaVersion: 1` to `schemaVersion: 2` initializes the following durable collections while preserving all v1 collections untouched:
-- `sessions[]`: Durable hashed HttpOnly cookie session records with expiration, user-agent, IP metadata, and revocation timestamps.
-- `workspaceInvites[]`: Pending collaborator invitation records with role assignment (`OWNER`, `ADMIN`, `EDITOR`, `ANALYST`, `VIEWER`).
-- `workspaceQuotas{}`: Per-workspace seat, monthly publish, storage MB, and monthly AI call quotas.
-- `oauthStates[]`: Single-use PKCE/state records for official social OAuth flows.
-- `oauthTokenVault[]`: AES-256-GCM encrypted token payloads keyed by `connectionId`.
-- `socialConnections[]`: Connected YouTube, Instagram Professional, and TikTok account metadata and capability flags.
-- `backgroundJobs[]`: Durable async job queue records with idempotency keys, retry attempts, backoff timestamps, and `DEAD_LETTER` state.
-- `rawAnalyticsSnapshots[]` & `normalizedMetrics[]`: Dual raw + normalized analytics store with explicit `MANUAL_IMPORT`, `OFFICIAL_API`, or `DEMO` provenance.
-- `comments[]`: Capability-aware comment inbox threads and reply audit state.
-- `intelligenceInsights[]`: Deterministic evidence-backed insight records with sample size (`n`) and confidence tiers.
-- `channelIdentities[]`: Per-platform brand pillar, visual style, tone, and pacing profiles.
-- `migrationReports[]` & `quarantinedRecords[]`: Full audit trail of every migration execution plus safe quarantine for any malformed legacy records.
+`DATA_DIR` is the canonical data directory environment variable (`STORAGE_DIR` remains temporarily supported with a structured deprecation warning).
 
-## 4. Idempotency & Quarantine Rules
-- Running `migrateStoreToV2()` on an already-migrated `schemaVersion: 2` store is a strict no-op (verified in automated tests).
-- If a legacy record fails structural validation (for example, missing `id` or broken foreign `workspaceId`), it is copied into `quarantinedRecords[]` with a diagnostic reason rather than crashing startup or silently dropping data.
+---
 
-## 5. Manual Export & Restore
-Workspace `OWNER` users can generate downloadable workspace backups and execute validated restores via:
-- `GET /api/v1/workspaces/:workspaceId/backup`
-- `POST /api/v1/workspaces/:workspaceId/backup`
-- `POST /api/v1/workspaces/:workspaceId/restore`
+## 2. Schema Migration (`v1 → v2 → v3`) & Fail-Closed Quarantine (`DATA-02`, `DATA-04`)
+- `CURRENT_SCHEMA_VERSION = 3` (`server/store/migration.ts`).
+- Migrations are idempotent and preserve all existing workspaces, projects, research sources, scripts, storyboards, assets, metadata variants, publishing records, analytics, and tombstones.
+- **Fail-Closed Corruption Handling**: If `store.json` is malformed or fails structural validation on load, `repository.ts` throws `StoreCorruptionError` rather than resetting data, copying the raw corrupt file and writing a diagnostic `.report.json` under `$DATA_DIR/quarantine/`.
+
+---
+
+## 3. Tenant-Scoped Backups & Workspace Deletion (`DATA-01`, `DATA-06`)
+- **Tenant-Scoped Backups (`server/store/workspaceBackup.ts`)**: Backups contain only records belonging to a single `workspaceId`. Restore validates exact workspace ownership (blocking cross-tenant restores) and atomically replaces only that workspace's records in live memory and on disk without touching other tenants.
+- **Complete Workspace Deletion**: Owner-confirmed `DELETE /api/v1/workspaces/:wsId` attempts upstream OAuth revocation, deletes all tenant collections (including audit logs, activity logs, raw analytics batches, and normalized metrics), deletes private media objects, and writes a minimal `WorkspaceTombstone`.
+
+---
+
+## 4. Migrating Local JSON to PostgreSQL (`DATA-03`)
+1. Provision Cloud SQL (PostgreSQL 16) and set `DATABASE_URL`.
+2. Apply `migrations/0001_initial_schema.sql` using `runSqlMigrations` (`server/persistence/postgresStore.ts`).
+3. Run `server/persistence/jsonToPostgresMigration.ts` in dry-run mode first to verify row counts and referential integrity, then execute the idempotent import.
+4. Set `PERSISTENCE_DRIVER=postgres` and verify `GET /ready` reports PostgreSQL readiness.

@@ -1,0 +1,313 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  acquireDataDirProcessLock,
+  getInitializedMarkerPath,
+  releaseDataDirProcessLock,
+} from '../server/store/repository';
+import type { FullInstanceBackupManifest } from './backup';
+
+export interface VerifyBackupResult {
+  valid: boolean;
+  backupDir: string;
+  manifest: FullInstanceBackupManifest;
+  verifiedMediaCount: number;
+}
+
+export interface RestoreFullBackupResult {
+  restored: boolean;
+  verifyOnly: boolean;
+  backupDir: string;
+  targetDataDir: string;
+  preRestoreSnapshotDir: string | null;
+  verifiedMediaCount: number;
+  storeChecksumSha256: string;
+}
+
+function sha256File(filePath: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('sha256');
+    const stream = fs.createReadStream(filePath);
+    stream.on('data', (chunk) => hash.update(chunk));
+    stream.on('error', reject);
+    stream.on('end', () => resolve(hash.digest('hex')));
+  });
+}
+
+/**
+ * Verifies a full-instance backup bundle (manifest + store.json JSON/checksum/size + every media file checksum/size).
+ * Throws immediately on any missing file, checksum mismatch, or boundary violation.
+ */
+export async function verifyFullInstanceBackup(backupDirInput: string): Promise<VerifyBackupResult> {
+  const backupDir = path.resolve(backupDirInput);
+  if (!fs.existsSync(backupDir) || !fs.statSync(backupDir).isDirectory()) {
+    throw new Error(`BACKUP_NOT_FOUND: Backup directory does not exist: ${backupDir}`);
+  }
+
+  const manifestPath = path.join(backupDir, 'manifest.json');
+  if (!fs.existsSync(manifestPath)) {
+    throw new Error(`MANIFEST_MISSING: Missing manifest.json in ${backupDir}`);
+  }
+
+  let manifest: FullInstanceBackupManifest;
+  try {
+    manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as FullInstanceBackupManifest;
+  } catch (err) {
+    throw new Error(
+      `MANIFEST_CORRUPT: Failed to parse manifest.json (${err instanceof Error ? err.message : 'parse error'}).`
+    );
+  }
+
+  if (
+    manifest.formatVersion !== 1 ||
+    manifest.storeFilename !== 'store.json' ||
+    typeof manifest.storeChecksumSha256 !== 'string' ||
+    !Array.isArray(manifest.mediaFiles)
+  ) {
+    throw new Error('MANIFEST_INVALID: manifest.json is missing required fields.');
+  }
+
+  const storePath = path.join(backupDir, 'store.json');
+  if (!fs.existsSync(storePath)) {
+    throw new Error(`STORE_BACKUP_MISSING: store.json missing in ${backupDir}`);
+  }
+
+  const storeStat = fs.statSync(storePath);
+  if (storeStat.size !== manifest.storeSizeBytes) {
+    throw new Error(
+      `STORE_SIZE_MISMATCH: Expected ${manifest.storeSizeBytes} bytes, found ${storeStat.size}.`
+    );
+  }
+
+  const actualStoreHash = await sha256File(storePath);
+  if (actualStoreHash !== manifest.storeChecksumSha256) {
+    throw new Error('STORE_CHECKSUM_MISMATCH: store.json SHA-256 verification failed.');
+  }
+
+  // Verify JSON parses cleanly
+  try {
+    const parsed = JSON.parse(fs.readFileSync(storePath, 'utf8')) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('store.json root must be a plain object.');
+    }
+  } catch (err) {
+    throw new Error(
+      `STORE_JSON_INVALID: store.json is not valid JSON (${err instanceof Error ? err.message : 'parse error'}).`
+    );
+  }
+
+  // Verify every media binary listed in manifest
+  const storageRoot = path.join(backupDir, 'storage');
+  for (const media of manifest.mediaFiles) {
+    if (
+      !media.relPath ||
+      media.relPath.includes('\0') ||
+      path.isAbsolute(media.relPath) ||
+      media.relPath.split(/[\\/]/).includes('..')
+    ) {
+      throw new Error(`MANIFEST_PATH_TRAVERSAL_BLOCKED: Illegal media path "${media.relPath}"`);
+    }
+    const mediaAbs = path.resolve(storageRoot, media.relPath);
+    if (!mediaAbs.startsWith(storageRoot + path.sep)) {
+      throw new Error(`MANIFEST_PATH_TRAVERSAL_BLOCKED: Media path escapes storage root: "${media.relPath}"`);
+    }
+    if (!fs.existsSync(mediaAbs)) {
+      throw new Error(`MEDIA_BACKUP_MISSING: Missing media file "${media.relPath}" in backup.`);
+    }
+    const lstat = fs.lstatSync(mediaAbs);
+    if (lstat.isSymbolicLink() || !lstat.isFile()) {
+      throw new Error(`MEDIA_BACKUP_INVALID: Expected regular file for "${media.relPath}".`);
+    }
+    if (lstat.size !== media.sizeBytes) {
+      throw new Error(
+        `MEDIA_SIZE_MISMATCH: "${media.relPath}" expected ${media.sizeBytes} bytes, found ${lstat.size}.`
+      );
+    }
+    const actualMediaHash = await sha256File(mediaAbs);
+    if (actualMediaHash !== media.sha256) {
+      throw new Error(`MEDIA_CHECKSUM_MISMATCH: "${media.relPath}" SHA-256 verification failed.`);
+    }
+  }
+
+  return {
+    valid: true,
+    backupDir,
+    manifest,
+    verifiedMediaCount: manifest.mediaFiles.length,
+  };
+}
+
+/**
+ * Restores a verified full-instance backup into `targetDataDir`.
+ * - Verifies manifest + store + ALL media checksums BEFORE touching `targetDataDir`
+ * - Acquires single-writer lock on `targetDataDir` so a live running server cannot be overwritten
+ * - Stages restore and preserves a pre-restore safety snapshot so failed restores leave live data intact
+ */
+export async function restoreFullInstanceBackup(options: {
+  backupDir: string;
+  targetDataDir: string;
+  verifyOnly?: boolean;
+  skipProcessLock?: boolean;
+}): Promise<RestoreFullBackupResult> {
+  const verified = await verifyFullInstanceBackup(options.backupDir);
+  const targetDataDir = path.resolve(options.targetDataDir);
+
+  if (options.verifyOnly) {
+    return {
+      restored: false,
+      verifyOnly: true,
+      backupDir: verified.backupDir,
+      targetDataDir,
+      preRestoreSnapshotDir: null,
+      verifiedMediaCount: verified.verifiedMediaCount,
+      storeChecksumSha256: verified.manifest.storeChecksumSha256,
+    };
+  }
+
+  fs.mkdirSync(targetDataDir, { recursive: true, mode: 0o700 });
+
+  let lockHeld = false;
+  if (!options.skipProcessLock) {
+    acquireDataDirProcessLock(targetDataDir);
+    lockHeld = true;
+  }
+
+  const stageId = `${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
+  const stagedStorePath = path.join(targetDataDir, `.restore-store-${stageId}.tmp`);
+  const stagedStorageDir = path.join(targetDataDir, `.restore-storage-${stageId}.tmp`);
+  let preRestoreSnapshotDir: string | null = null;
+
+  try {
+    // 1. Copy verified store.json & media binaries into staging inside targetDataDir (same filesystem for atomic rename)
+    fs.copyFileSync(path.join(verified.backupDir, 'store.json'), stagedStorePath);
+    try {
+      fs.chmodSync(stagedStorePath, 0o600);
+    } catch {
+      // ignore
+    }
+
+    fs.mkdirSync(stagedStorageDir, { recursive: true, mode: 0o700 });
+    for (const media of verified.manifest.mediaFiles) {
+      const srcAbs = path.resolve(verified.backupDir, 'storage', media.relPath);
+      const dstAbs = path.resolve(stagedStorageDir, media.relPath);
+      if (!dstAbs.startsWith(stagedStorageDir + path.sep)) {
+        throw new Error(`RESTORE_PATH_TRAVERSAL_BLOCKED: ${media.relPath}`);
+      }
+      fs.mkdirSync(path.dirname(dstAbs), { recursive: true, mode: 0o700 });
+      fs.copyFileSync(srcAbs, dstAbs);
+      try {
+        fs.chmodSync(dstAbs, 0o600);
+      } catch {
+        // ignore
+      }
+    }
+
+    // 2. Preserve existing live store/storage in a pre-restore safety folder before swapping
+    const liveStorePath = path.join(targetDataDir, 'store.json');
+    const liveStorageDir = path.join(targetDataDir, 'storage');
+    if (fs.existsSync(liveStorePath) || fs.existsSync(liveStorageDir)) {
+      const snapStamp = new Date().toISOString().replace(/[:.]/g, '-');
+      preRestoreSnapshotDir = path.join(targetDataDir, `.pre-restore-${snapStamp}`);
+      fs.mkdirSync(preRestoreSnapshotDir, { recursive: true, mode: 0o700 });
+      if (fs.existsSync(liveStorePath)) {
+        fs.copyFileSync(liveStorePath, path.join(preRestoreSnapshotDir, 'store.json'));
+      }
+      if (fs.existsSync(liveStorageDir)) {
+        fs.renameSync(liveStorageDir, path.join(preRestoreSnapshotDir, 'storage'));
+      }
+    }
+
+    // 3. Atomic commit of staged storage + store.json
+    fs.renameSync(stagedStorageDir, liveStorageDir);
+    fs.renameSync(stagedStorePath, liveStorePath);
+
+    // Record initialization marker
+    fs.writeFileSync(getInitializedMarkerPath(targetDataDir), new Date().toISOString(), {
+      encoding: 'utf8',
+      mode: 0o600,
+    });
+
+    return {
+      restored: true,
+      verifyOnly: false,
+      backupDir: verified.backupDir,
+      targetDataDir,
+      preRestoreSnapshotDir,
+      verifiedMediaCount: verified.verifiedMediaCount,
+      storeChecksumSha256: verified.manifest.storeChecksumSha256,
+    };
+  } catch (err) {
+    // Roll back live storage if it was moved into preRestoreSnapshotDir before error
+    if (preRestoreSnapshotDir) {
+      const movedStorage = path.join(preRestoreSnapshotDir, 'storage');
+      const liveStorageDir = path.join(targetDataDir, 'storage');
+      if (fs.existsSync(movedStorage) && !fs.existsSync(liveStorageDir)) {
+        try {
+          fs.renameSync(movedStorage, liveStorageDir);
+        } catch {
+          // best-effort rollback
+        }
+      }
+    }
+    try {
+      if (fs.existsSync(stagedStorePath)) fs.unlinkSync(stagedStorePath);
+      if (fs.existsSync(stagedStorageDir)) fs.rmSync(stagedStorageDir, { recursive: true, force: true });
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
+  } finally {
+    if (lockHeld) {
+      releaseDataDirProcessLock(targetDataDir);
+    }
+  }
+}
+
+async function main() {
+  const args = process.argv.slice(2);
+  let backupDir = '';
+  let targetDataDir = process.env.TARGET_DATA_DIR || '';
+  let verifyOnly = false;
+
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--backup-dir' && args[i + 1]) {
+      backupDir = args[++i];
+    } else if (args[i] === '--target-dir' && args[i + 1]) {
+      targetDataDir = args[++i];
+    } else if (args[i] === '--verify-only') {
+      verifyOnly = true;
+    }
+  }
+
+  if (!backupDir) {
+    console.error(
+      'Usage: tsx scripts/restore.ts --backup-dir <path-to-backup> [--target-dir <path>] [--verify-only]'
+    );
+    process.exit(1);
+  }
+  if (!verifyOnly && !targetDataDir) {
+    console.error(
+      'ERROR: Provide --target-dir <path> explicitly (for safety, restore never overwrites DATA_DIR implicitly).'
+    );
+    process.exit(1);
+  }
+
+  const result = await restoreFullInstanceBackup({
+    backupDir,
+    targetDataDir: targetDataDir || path.resolve('.restore-verify-noop'),
+    verifyOnly,
+  });
+
+  console.log(JSON.stringify(result, null, 2));
+}
+
+const isDirectRun =
+  process.argv[1] && path.resolve(process.argv[1]) === path.resolve(import.meta.filename);
+
+if (isDirectRun) {
+  main().catch((err) => {
+    console.error(`ERROR: ${err instanceof Error ? err.message : String(err)}`);
+    process.exit(1);
+  });
+}

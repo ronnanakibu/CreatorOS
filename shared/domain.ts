@@ -76,6 +76,7 @@ export interface PersistedSession {
   email: string;
   isDemoSession: boolean;
   tokenHash: string;
+  csrfTokenHash?: string;
   userAgent: string;
   createdAt: string;
   lastActiveAt: string;
@@ -125,8 +126,13 @@ export interface WorkspaceInvitation {
   workspaceId: string;
   email: string;
   role: WorkspaceRole;
-  status: 'PENDING' | 'ACCEPTED' | 'REVOKED';
+  status: 'PENDING' | 'ACCEPTED' | 'REVOKED' | 'EXPIRED';
+  tokenHash?: string;
+  deliveryStatus?: 'LINK_ONLY_EMAIL_NOT_CONFIGURED' | 'DELIVERED';
   invitedBy: string;
+  acceptedByUserId?: string | null;
+  acceptedAt?: string | null;
+  revokedAt?: string | null;
   createdAt: string;
   expiresAt: string;
 }
@@ -426,6 +432,8 @@ export interface PublishJob {
   status: ManualPublishStatus;
   plannedDate: string | null;
   timezone: string;
+  scheduledLocalTime?: string | null;
+  batchId?: string | null;
   idempotencyKey?: string;
   handoffExportedAt: string | null;
   userProvidedPublicUrl: string | null;
@@ -436,9 +444,12 @@ export interface PublishJob {
   confirmationProvenance: 'USER_PROVIDED' | 'OFFICIAL_API_CONFIRMED' | null;
   providerRequestId?: string | null;
   providerMediaId?: string | null;
+  providerProcessingState?: string | null;
   providerErrorMessage?: string | null;
+  resumableUploadUri?: string | null;
   userConfirmedLivePublish?: boolean;
   tiktokPrivacyLevel?: 'PUBLIC_TO_EVERYONE' | 'MUTUAL_FOLLOW_FRIENDS' | 'SELF_ONLY' | null;
+  tiktokPublishMode?: 'DIRECT_POST' | 'INBOX_UPLOAD' | null;
   createdAt: string;
   updatedAt: string;
   createdBy: string;
@@ -507,6 +518,9 @@ export type BackgroundJobType =
   | 'OFFICIAL_PUBLISH'
   | 'ANALYTICS_SYNC'
   | 'COMMENTS_SYNC'
+  | 'COMMENT_REPLY'
+  | 'TOKEN_REFRESH'
+  | 'MEDIA_PURGE'
   | 'MANUAL_REMINDER'
   | 'BACKUP_SNAPSHOT';
 
@@ -517,6 +531,7 @@ export type BackgroundJobStatus =
   | 'RETRY_SCHEDULED'
   | 'FAILED'
   | 'DEAD_LETTER'
+  | 'CANCEL_REQUESTED'
   | 'CANCELLED';
 
 export interface BackgroundJob {
@@ -530,6 +545,12 @@ export interface BackgroundJob {
   attempts: number;
   maxAttempts: number;
   nextRunAt: string;
+  leaseOwner?: string | null;
+  leaseExpiresAt?: string | null;
+  heartbeatAt?: string | null;
+  cancelRequestedAt?: string | null;
+  resumableUploadUri?: string | null;
+  uploadedBytes?: number | null;
   lastErrorCode: string | null;
   lastErrorMessage: string | null;
   payload: Record<string, string | number | boolean | null>;
@@ -547,6 +568,55 @@ export type AnalyticsProvenance =
   | 'USER_CONFIRMED_PUBLICATION'
   | 'DEMO_STATIC';
 
+export type MetricKey =
+  | 'views'
+  | 'impressions'
+  | 'reach'
+  | 'likes'
+  | 'comments'
+  | 'shares'
+  | 'saves'
+  | 'followersDelta'
+  | 'avgViewDurationSec';
+
+export interface RawAnalyticsBatch {
+  id: string;
+  workspaceId: string;
+  platform: PlatformKey;
+  provenance: AnalyticsProvenance;
+  sourceApi: string;
+  sourceVersion: string;
+  checksumSha256: string;
+  importedBy: string;
+  importedAt: string;
+  recordCount: number;
+  rejectedCount: number;
+  payloadSummary: string;
+  rawPayload: unknown;
+}
+
+export interface NormalizedMetricFact {
+  id: string;
+  workspaceId: string;
+  batchId: string;
+  platform: PlatformKey;
+  projectId: string | null;
+  publishJobId: string | null;
+  externalPostId: string | null;
+  postTitle: string;
+  metricKey: MetricKey;
+  value: number | null;
+  unit: 'count' | 'seconds';
+  periodStart: string;
+  periodEnd: string;
+  aggregationType: 'CUMULATIVE' | 'DELTA';
+  observedAt: string;
+  provenance: AnalyticsProvenance;
+  sourceApi: string;
+  sourceDefinition: string;
+  dedupeKey: string;
+}
+
 export interface AnalyticsSnapshot {
   id: string;
   workspaceId: string;
@@ -562,6 +632,9 @@ export interface AnalyticsSnapshot {
   sourceApi: string;
   sourceDefinition: string;
   freshness: 'FRESH' | 'STALE' | 'PARTIAL' | 'MANUAL_IMPORT' | 'DEMO_STATIC';
+  aggregationType?: 'CUMULATIVE' | 'DELTA';
+  batchId?: string | null;
+  dedupeKey?: string | null;
   metrics: {
     views: number | null;
     impressions: number | null;
@@ -575,6 +648,16 @@ export interface AnalyticsSnapshot {
   };
   rawPayloadSummary?: Record<string, string | number | null>;
 }
+
+export type CommentStatus =
+  | 'UNANSWERED'
+  | 'DRAFT_SAVED'
+  | 'QUEUED'
+  | 'SENDING'
+  | 'REPLIED'
+  | 'FAILED'
+  | 'UNSUPPORTED'
+  | 'HIDDEN';
 
 export interface CommentRecord {
   id: string;
@@ -590,9 +673,12 @@ export interface CommentRecord {
   replyCount: number | null;
   permalink: string | null;
   sentiment: 'POSITIVE' | 'NEUTRAL' | 'QUESTION' | 'CRITIQUE' | 'UNCLASSIFIED';
-  status: 'UNANSWERED' | 'REPLIED' | 'HIDDEN';
+  status: CommentStatus;
   replyDraft: string;
   repliedAt: string | null;
+  providerReplyId?: string | null;
+  replyJobId?: string | null;
+  replyErrorMessage?: string | null;
   provenance: 'LIVE_OFFICIAL_API' | 'DEMO_STATIC';
   syncedAt: string;
 }
@@ -647,6 +733,33 @@ export interface AuditEvent {
   createdAt: string;
 }
 
+export interface WorkspaceTombstone {
+  workspaceId: string;
+  deletedAt: string;
+  deletedByUserId: string;
+  mediaPurgeJobId: string | null;
+  purgedAssetCount: number;
+}
+
+export interface WorkspaceBackupMediaEntry {
+  assetId: string;
+  storageRelPath: string;
+  checksumSha256: string;
+  sizeBytes: number;
+  detectedMimeType: string;
+}
+
+export interface WorkspaceBackupManifest {
+  formatVersion: number;
+  exportedAt: string;
+  workspaceId: string;
+  workspaceName: string;
+  schemaVersion: number;
+  recordCounts: Record<string, number>;
+  mediaFiles: WorkspaceBackupMediaEntry[];
+  payloadChecksumSha256: string;
+}
+
 export type CapabilityState =
   | 'supported'
   | 'unsupported'
@@ -674,6 +787,9 @@ export interface PlatformIntegrationSnapshot {
   connectionStatus: IntegrationStatus;
   serverCredentialsConfigured: boolean;
   officialApiPublishingEnabled: boolean;
+  directPostEnabled?: boolean;
+  inboxUploadEnabled?: boolean;
+  graphApiVersion?: string | null;
   accountHandle: string | null;
   accountType: SocialConnectionRecord['accountType'] | null;
   grantedScopes: string[];

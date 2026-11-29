@@ -2,14 +2,18 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import {
   CheckCircle2,
+  Copy,
   DatabaseBackup,
   Download,
+  KeyRound,
   LogOut,
   Plus,
+  RotateCcw,
   Save,
   ShieldAlert,
   ShieldCheck,
   Trash2,
+  UserMinus,
   Users,
 } from 'lucide-react';
 import type {
@@ -50,19 +54,34 @@ interface ActiveSessionInfo {
 interface BackupSummary {
   filename: string;
   sizeBytes: number;
-  createdAt: string;
+  modifiedAt: string;
+  workspaceId?: string;
+  mediaCount?: number;
 }
 
-const ROLES: WorkspaceRole[] = ['OWNER', 'ADMIN', 'EDITOR', 'ANALYST', 'VIEWER'];
+interface IssuedInviteBanner {
+  email: string;
+  role: WorkspaceRole;
+  inviteToken: string;
+  inviteUrl: string;
+  deliveryNote: string;
+}
+
+const INVITABLE_ROLES: WorkspaceRole[] = ['ADMIN', 'EDITOR', 'ANALYST', 'VIEWER'];
 
 export function SettingsPage() {
-  const { activeWorkspace, updateActiveWorkspaceState, refreshSession, logout } = useAuth();
+  const { user, activeWorkspace, updateActiveWorkspaceState, refreshSession, logout } = useAuth();
   const location = useLocation();
   const navigate = useNavigate();
 
-  const initialTab: SettingsTab = location.pathname.includes('/workspace')
-    ? 'workspace'
-    : 'modes';
+  const searchParams = new URLSearchParams(location.search);
+  const urlInviteToken = searchParams.get('inviteToken') || '';
+
+  const initialTab: SettingsTab = urlInviteToken
+    ? 'team'
+    : location.pathname.includes('/workspace')
+      ? 'workspace'
+      : 'modes';
   const [tab, setTab] = useState<SettingsTab>(initialTab);
 
   const [aiStatus, setAiStatus] = useState<AIProviderStatusSnapshot | null>(null);
@@ -86,14 +105,34 @@ export function SettingsPage() {
   const [wsLang, setWsLang] = useState(activeWorkspace?.language || 'en');
   const [savingWs, setSavingWs] = useState(false);
 
-  // Invite form
+  // Invite form & one-time token display
   const [inviteEmail, setInviteEmail] = useState('');
   const [inviteRole, setInviteRole] = useState<WorkspaceRole>('EDITOR');
   const [inviting, setInviting] = useState(false);
+  const [issuedInvite, setIssuedInvite] = useState<IssuedInviteBanner | null>(null);
+
+  // Explicit recipient invitation acceptance form
+  const [acceptTokenInput, setAcceptTokenInput] = useState(urlInviteToken);
+  const [acceptingInvite, setAcceptingInvite] = useState(false);
+
+  // Owner-only transfer ownership
+  const [transferTargetUserId, setTransferTargetUserId] = useState('');
+  const [transferConfirmName, setTransferConfirmName] = useState('');
+  const [transferringOwnership, setTransferringOwnership] = useState(false);
+
+  // Backup restore state
+  const [restoringFilename, setRestoringFilename] = useState<string | null>(null);
 
   // Owner-only delete confirmation
   const [deleteConfirmName, setDeleteConfirmName] = useState('');
   const [deletingWs, setDeletingWs] = useState(false);
+
+  useEffect(() => {
+    if (urlInviteToken) {
+      setTab('team');
+      setAcceptTokenInput(urlInviteToken);
+    }
+  }, [urlInviteToken]);
 
   const loadAll = useCallback(async () => {
     if (!activeWorkspace) return;
@@ -204,23 +243,59 @@ export function SettingsPage() {
     setInviting(true);
     setError(null);
     setNotice(null);
+    setIssuedInvite(null);
     try {
-      const res = await apiRequest<{ invitation: WorkspaceInvitation }>(
-        `/workspaces/${activeWorkspace.id}/invitations`,
-        {
-          method: 'POST',
-          body: { email: inviteEmail.trim(), role: inviteRole },
-        }
-      );
+      const res = await apiRequest<{
+        invitation: WorkspaceInvitation;
+        inviteToken: string;
+        inviteUrl: string;
+        deliveryNote: string;
+      }>(`/workspaces/${activeWorkspace.id}/invitations`, {
+        method: 'POST',
+        body: { email: inviteEmail.trim(), role: inviteRole },
+      });
       setInviteEmail('');
+      setIssuedInvite({
+        email: res.invitation.email,
+        role: res.invitation.role,
+        inviteToken: res.inviteToken,
+        inviteUrl: res.inviteUrl,
+        deliveryNote: res.deliveryNote,
+      });
       setNotice(
-        `Invitation recorded for ${res.invitation.email} as ${res.invitation.role} (${res.invitation.status}).`
+        `One-time invitation link issued for ${res.invitation.email} as ${res.invitation.role}. Share it directly with the recipient.`
       );
       await loadAll();
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Unable to send invitation.');
     } finally {
       setInviting(false);
+    }
+  };
+
+  const handleAcceptInvitation = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = acceptTokenInput.trim();
+    if (!cleaned) return;
+    setAcceptingInvite(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await apiRequest<{ workspace: Workspace; membership: { role: WorkspaceRole } }>(
+        '/invitations/accept',
+        {
+          method: 'POST',
+          body: { token: cleaned },
+        }
+      );
+      setAcceptTokenInput('');
+      setNotice(`Joined workspace "${res.workspace.name}" as ${res.membership.role}.`);
+      await refreshSession();
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Unable to accept invitation token.');
+    } finally {
+      setAcceptingInvite(false);
     }
   };
 
@@ -237,6 +312,47 @@ export function SettingsPage() {
       await loadAll();
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Unable to update member role.');
+    }
+  };
+
+  const handleRemoveMember = async (userId: string, email: string) => {
+    if (!activeWorkspace) return;
+    setError(null);
+    setNotice(null);
+    try {
+      await apiRequest(`/workspaces/${activeWorkspace.id}/members/${userId}`, {
+        method: 'DELETE',
+      });
+      setNotice(`Removed ${email} from this workspace.`);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Unable to remove workspace member.');
+    }
+  };
+
+  const handleTransferOwnership = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeWorkspace || !transferTargetUserId) return;
+    setTransferringOwnership(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await apiRequest(`/workspaces/${activeWorkspace.id}/transfer-ownership`, {
+        method: 'POST',
+        body: {
+          targetUserId: transferTargetUserId,
+          confirmWorkspaceName: transferConfirmName.trim(),
+        },
+      });
+      setTransferTargetUserId('');
+      setTransferConfirmName('');
+      setNotice('Workspace ownership transferred. Your role is now ADMIN.');
+      await refreshSession();
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Ownership transfer failed.');
+    } finally {
+      setTransferringOwnership(false);
     }
   };
 
@@ -258,10 +374,39 @@ export function SettingsPage() {
     setNotice(null);
     try {
       await apiRequest(`/workspaces/${activeWorkspace.id}/backups`, { method: 'POST' });
-      setNotice('Point-in-time verified workspace backup created.');
+      setNotice('Tenant-scoped verified workspace backup created (with media SHA-256 checksums).');
       await loadAll();
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Backup creation failed.');
+    }
+  };
+
+  const handleRestoreBackup = async (filename: string) => {
+    if (!activeWorkspace) return;
+    setRestoringFilename(filename);
+    setError(null);
+    setNotice(null);
+    try {
+      await apiRequest(`/workspaces/${activeWorkspace.id}/backups/restore`, {
+        method: 'POST',
+        body: { filename },
+      });
+      setNotice(`Restored workspace "${activeWorkspace.name}" from verified snapshot ${filename}.`);
+      await refreshSession();
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Workspace snapshot restore failed.');
+    } finally {
+      setRestoringFilename(null);
+    }
+  };
+
+  const handleCopyText = async (label: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setNotice(`Copied ${label} to clipboard.`);
+    } catch {
+      setError(`Could not access clipboard — please copy the ${label} manually.`);
     }
   };
 
@@ -539,45 +684,136 @@ export function SettingsPage() {
             )}
 
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-              {/* Members List */}
-              <section className="lg:col-span-7 bg-[#151A22] border border-[#2A3340] rounded-xl overflow-hidden">
-                <div className="px-5 py-4 border-b border-[#2A3340] flex items-center justify-between">
-                  <div className="flex items-center gap-2">
-                    <Users className="w-4 h-4 text-[#8B7CFF]" />
-                    <h2 className="font-display text-base font-semibold text-[#F3F5F7]">
-                      Workspace Members (Your role: {currentRole})
-                    </h2>
+              {/* Members List & Ownership Transfer */}
+              <div className="lg:col-span-7 space-y-5">
+                <section className="bg-[#151A22] border border-[#2A3340] rounded-xl overflow-hidden">
+                  <div className="px-5 py-4 border-b border-[#2A3340] flex items-center justify-between">
+                    <div className="flex items-center gap-2">
+                      <Users className="w-4 h-4 text-[#8B7CFF]" />
+                      <h2 className="font-display text-base font-semibold text-[#F3F5F7]">
+                        Workspace Members (Your role: {currentRole})
+                      </h2>
+                    </div>
                   </div>
-                </div>
-                <ul className="divide-y divide-[#2A3340]">
-                  {members.map((m) => (
-                    <li key={m.userId} className="px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
-                      <div>
-                        <p className="text-sm font-medium text-[#F3F5F7]">{m.displayName}</p>
-                        <p className="text-[#707C8C]">{m.email}</p>
-                      </div>
-                      {currentRole === 'OWNER' || currentRole === 'ADMIN' ? (
-                        <select
-                          aria-label={`Role for ${m.email}`}
-                          value={m.role}
-                          onChange={(e) => handleRoleChange(m.userId, e.target.value as WorkspaceRole)}
-                          className="px-2.5 py-1.5 rounded-lg bg-[#0D1015] border border-[#2A3340] text-xs font-mono text-[#F3F5F7]"
-                        >
-                          {ROLES.map((r) => (
-                            <option key={r} value={r}>
-                              {r}
-                            </option>
-                          ))}
-                        </select>
-                      ) : (
-                        <span className="font-mono text-[#C8F36A]">{m.role}</span>
-                      )}
-                    </li>
-                  ))}
-                </ul>
-              </section>
+                  <ul className="divide-y divide-[#2A3340]">
+                    {members.map((m) => {
+                      const isSelf = m.userId === user?.id;
+                      const canManageMembers = currentRole === 'OWNER' || currentRole === 'ADMIN';
+                      const canEditTargetRole =
+                        canManageMembers &&
+                        !isSelf &&
+                        !(currentRole === 'ADMIN' && m.role === 'OWNER');
+                      const allowedRoles: WorkspaceRole[] =
+                        currentRole === 'OWNER'
+                          ? ['OWNER', ...INVITABLE_ROLES]
+                          : INVITABLE_ROLES;
+                      const canRemoveTarget =
+                        canEditTargetRole && !activeWorkspace?.isDemo && m.role !== 'OWNER';
 
-              {/* Invite Form & Pending Invitations */}
+                      return (
+                        <li
+                          key={m.userId}
+                          className="px-5 py-3.5 flex flex-wrap items-center justify-between gap-3 text-xs"
+                        >
+                          <div>
+                            <p className="text-sm font-medium text-[#F3F5F7]">
+                              {m.displayName}{' '}
+                              {isSelf && (
+                                <span className="ml-1 font-mono text-[11px] text-[#8B7CFF]">(You)</span>
+                              )}
+                            </p>
+                            <p className="text-[#707C8C]">{m.email}</p>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            {canEditTargetRole ? (
+                              <select
+                                aria-label={`Role for ${m.email}`}
+                                value={m.role}
+                                onChange={(e) =>
+                                  handleRoleChange(m.userId, e.target.value as WorkspaceRole)
+                                }
+                                className="px-2.5 py-1.5 rounded-lg bg-[#0D1015] border border-[#2A3340] text-xs font-mono text-[#F3F5F7]"
+                              >
+                                {allowedRoles.map((r) => (
+                                  <option key={r} value={r}>
+                                    {r}
+                                  </option>
+                                ))}
+                              </select>
+                            ) : (
+                              <span className="font-mono text-[#C8F36A]">{m.role}</span>
+                            )}
+                            {canRemoveTarget && (
+                              <button
+                                type="button"
+                                onClick={() => handleRemoveMember(m.userId, m.email)}
+                                aria-label={`Remove ${m.email}`}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#2A161A] border border-[#F87171]/40 text-[#FCA5A5] hover:bg-[#3A1B21]"
+                              >
+                                <UserMinus className="w-3.5 h-3.5" />
+                                <span>Remove</span>
+                              </button>
+                            )}
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </section>
+
+                {/* Owner-only Transfer Ownership */}
+                {currentRole === 'OWNER' && !activeWorkspace?.isDemo && members.length > 1 && (
+                  <form
+                    onSubmit={handleTransferOwnership}
+                    className="bg-[#151A22] border border-[#F59E0B]/40 rounded-xl p-5 space-y-3"
+                  >
+                    <h3 className="font-display text-sm font-semibold text-[#FCD34D]">
+                      Transfer Workspace Ownership (Owner Only)
+                    </h3>
+                    <p className="text-xs text-[#A0AAB7]">
+                      Promotes another workspace member to OWNER and moves your role to ADMIN. Type{' '}
+                      <span className="font-mono text-[#F3F5F7]">{activeWorkspace?.name}</span> to confirm.
+                    </p>
+                    <select
+                      aria-label="New workspace owner"
+                      value={transferTargetUserId}
+                      onChange={(e) => setTransferTargetUserId(e.target.value)}
+                      required
+                      className="w-full px-3 py-2 rounded-lg bg-[#0D1015] border border-[#2A3340] text-sm text-[#F3F5F7]"
+                    >
+                      <option value="">Select target member…</option>
+                      {members
+                        .filter((m) => m.userId !== user?.id)
+                        .map((m) => (
+                          <option key={m.userId} value={m.userId}>
+                            {m.displayName} ({m.email}) — {m.role}
+                          </option>
+                        ))}
+                    </select>
+                    <input
+                      type="text"
+                      value={transferConfirmName}
+                      onChange={(e) => setTransferConfirmName(e.target.value)}
+                      placeholder={activeWorkspace?.name || ''}
+                      aria-label="Confirm workspace name for ownership transfer"
+                      className="w-full px-3 py-2 rounded-lg bg-[#0D1015] border border-[#2A3340] text-xs text-[#F3F5F7]"
+                    />
+                    <button
+                      type="submit"
+                      disabled={
+                        transferringOwnership ||
+                        !transferTargetUserId ||
+                        transferConfirmName.trim() !== activeWorkspace?.name
+                      }
+                      className="px-3.5 py-2 rounded-lg text-xs font-semibold bg-[#F59E0B] text-[#0D1015] disabled:opacity-40"
+                    >
+                      {transferringOwnership ? 'Transferring…' : 'Transfer Ownership'}
+                    </button>
+                  </form>
+                )}
+              </div>
+
+              {/* Invite Form, One-Time Token Banner, Accept Invite Form & Pending Invitations */}
               <div className="lg:col-span-5 space-y-5">
                 <form
                   onSubmit={handleInviteMember}
@@ -587,7 +823,7 @@ export function SettingsPage() {
                     Invite Collaborator
                   </h2>
                   <p className="text-xs text-[#707C8C]">
-                    Roles: OWNER, ADMIN, EDITOR, ANALYST, VIEWER.
+                    Generates a single-use hashed invitation link for ADMIN, EDITOR, ANALYST, or VIEWER. Recipients must explicitly accept with a matching account email.
                   </p>
                   <input
                     type="email"
@@ -598,11 +834,12 @@ export function SettingsPage() {
                     className="w-full px-3 py-2 rounded-lg bg-[#0D1015] border border-[#2A3340] text-sm text-[#F3F5F7]"
                   />
                   <select
+                    aria-label="Invitation role"
                     value={inviteRole}
                     onChange={(e) => setInviteRole(e.target.value as WorkspaceRole)}
                     className="w-full px-3 py-2 rounded-lg bg-[#0D1015] border border-[#2A3340] text-sm text-[#F3F5F7]"
                   >
-                    {ROLES.map((r) => (
+                    {INVITABLE_ROLES.map((r) => (
                       <option key={r} value={r}>
                         {r}
                       </option>
@@ -614,7 +851,65 @@ export function SettingsPage() {
                     className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold bg-[#8B7CFF] text-[#0D1015] disabled:opacity-40"
                   >
                     <Plus className="w-3.5 h-3.5" />
-                    <span>{inviting ? 'Inviting…' : 'Send Workspace Invite'}</span>
+                    <span>{inviting ? 'Generating Invite…' : 'Generate One-Time Invite Link'}</span>
+                  </button>
+                </form>
+
+                {issuedInvite && (
+                  <section className="bg-[#14241B] border border-[#4ADE80]/40 rounded-xl p-4 space-y-2.5 text-xs">
+                    <p className="font-semibold text-[#86EFAC]">
+                      One-Time Invitation Ready for {issuedInvite.email} ({issuedInvite.role})
+                    </p>
+                    <p className="text-[#A0AAB7] leading-relaxed">{issuedInvite.deliveryNote}</p>
+                    <div className="p-2.5 rounded-lg bg-[#0D1015] border border-[#2A3340] font-mono text-[11px] text-[#F3F5F7] break-all">
+                      {issuedInvite.inviteUrl}
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={() => handleCopyText('invitation link', issuedInvite.inviteUrl)}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#1B222D] border border-[#2A3340] text-[#F3F5F7]"
+                      >
+                        <Copy className="w-3.5 h-3.5" />
+                        <span>Copy Invite Link</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleCopyText('invitation token', issuedInvite.inviteToken)}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#1B222D] border border-[#2A3340] text-[#C8F36A]"
+                      >
+                        <KeyRound className="w-3.5 h-3.5" />
+                        <span>Copy Token</span>
+                      </button>
+                    </div>
+                  </section>
+                )}
+
+                <form
+                  onSubmit={handleAcceptInvitation}
+                  className="bg-[#151A22] border border-[#2A3340] rounded-xl p-5 space-y-3"
+                >
+                  <h2 className="font-display text-sm font-semibold text-[#F3F5F7]">
+                    Accept Workspace Invitation Token
+                  </h2>
+                  <p className="text-xs text-[#707C8C]">
+                    Paste a single-use invitation token sent to <span className="font-mono text-[#F3F5F7]">{user?.email}</span>.
+                  </p>
+                  <input
+                    type="text"
+                    value={acceptTokenInput}
+                    onChange={(e) => setAcceptTokenInput(e.target.value)}
+                    placeholder="Paste one-time invite token…"
+                    aria-label="Workspace invitation token"
+                    className="w-full px-3 py-2 rounded-lg bg-[#0D1015] border border-[#2A3340] text-xs font-mono text-[#F3F5F7]"
+                  />
+                  <button
+                    type="submit"
+                    disabled={acceptingInvite || !acceptTokenInput.trim()}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-[#C8F36A] text-[#0D1015] disabled:opacity-40"
+                  >
+                    <KeyRound className="w-3.5 h-3.5" />
+                    <span>{acceptingInvite ? 'Accepting…' : 'Accept Invitation'}</span>
                   </button>
                 </form>
 
@@ -745,11 +1040,16 @@ export function SettingsPage() {
                 </ul>
               </section>
 
-              {/* Backups & Export */}
+              {/* Tenant-Scoped Backups & Export */}
               <section className="bg-[#151A22] border border-[#2A3340] rounded-xl p-5 space-y-3">
-                <h2 className="font-display text-base font-semibold text-[#F3F5F7]">
-                  Data Export & Verified Backups
-                </h2>
+                <div>
+                  <h2 className="font-display text-base font-semibold text-[#F3F5F7]">
+                    Tenant-Scoped Workspace Backups & Export
+                  </h2>
+                  <p className="text-xs text-[#707C8C] mt-0.5">
+                    Snapshots capture only this workspace&apos;s records plus SHA-256 media checksums. Restoring never affects other workspaces.
+                  </p>
+                </div>
                 <div className="flex flex-wrap gap-2">
                   <button
                     type="button"
@@ -766,10 +1066,40 @@ export function SettingsPage() {
                       className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium bg-[#0D1015] border border-[#2A3340] text-[#C8F36A]"
                     >
                       <DatabaseBackup className="w-3.5 h-3.5" />
-                      <span>Snapshot Backup ({backups.length})</span>
+                      <span>Create Workspace Snapshot ({backups.length})</span>
                     </button>
                   )}
                 </div>
+                {backups.length > 0 && (
+                  <ul className="space-y-2 pt-1 text-xs">
+                    {backups.slice(0, 6).map((b) => (
+                      <li
+                        key={b.filename}
+                        className="p-2.5 rounded-lg bg-[#0D1015] border border-[#2A3340] flex flex-wrap items-center justify-between gap-2"
+                      >
+                        <div className="min-w-0">
+                          <p className="font-mono text-[#F3F5F7] truncate">{b.filename}</p>
+                          <p className="text-[11px] text-[#707C8C] font-mono">
+                            {(b.sizeBytes / 1024).toFixed(1)} KB
+                            {typeof b.mediaCount === 'number' ? ` · ${b.mediaCount} media files` : ''} ·{' '}
+                            {b.modifiedAt.slice(0, 16).replace('T', ' ')} UTC
+                          </p>
+                        </div>
+                        {currentRole === 'OWNER' && (
+                          <button
+                            type="button"
+                            disabled={restoringFilename !== null}
+                            onClick={() => handleRestoreBackup(b.filename)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#1B222D] border border-[#2A3340] text-[#C8F36A] hover:border-[#8B7CFF] disabled:opacity-40"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" />
+                            <span>{restoringFilename === b.filename ? 'Restoring…' : 'Restore'}</span>
+                          </button>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                )}
                 {migrations.length > 0 && (
                   <p className="text-[11px] font-mono text-[#707C8C]">
                     Latest migration: v{migrations[migrations.length - 1].fromSchemaVersion} → v

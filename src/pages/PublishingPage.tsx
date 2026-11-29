@@ -223,6 +223,7 @@ export function PublishingPage() {
     try {
       const res = await apiRequest<{
         publishJob: PublishJob;
+        backgroundJob?: BackgroundJob;
         deduplicated?: boolean;
       }>(`/workspaces/${activeWorkspace.id}/publishing/${officialJob.id}/execute-official`, {
         method: 'POST',
@@ -236,7 +237,7 @@ export function PublishingPage() {
       setNotice(
         res.deduplicated
           ? 'Idempotency guard matched an existing publish job — duplicate upload prevented.'
-          : `Official ${PLATFORM_LABELS[officialJob.platform]} API publish completed (${res.publishJob.status}).`
+          : `Queued Official ${PLATFORM_LABELS[officialJob.platform]} API publish (${res.publishJob.status}${res.backgroundJob ? ` · job ${res.backgroundJob.id}` : ''}). Track live execution in Background Jobs below.`
       );
       await loadData();
     } catch (err) {

@@ -1,18 +1,18 @@
-# Creator OS — Known Limitations & External Prerequisites (v2.2)
+# Creator OS — Known Limitations & External Setup Prerequisites (v2.3)
 
-Creator OS v2.2 is classified as **`Production Candidate — External Setup Pending`**. The items below are explicit, truthful boundaries—never simulated or hidden.
+Creator OS v2.3 is classified as **`PRODUCTION_CANDIDATE — EXTERNAL SETUP PENDING`**. All repository-level remediation items are implemented and verified; the constraints below are strictly external infrastructure, platform review, or out-of-scope product boundaries.
 
-## 1. External OAuth Credentials & Platform Reviews Required for Official API Mode
-- **YouTube Shorts**: Requires owner-provided `YOUTUBE_CLIENT_ID` and `YOUTUBE_CLIENT_SECRET`, Google Cloud YouTube Data API v3 + YouTube Analytics API enabled, registered callback URIs, and Google OAuth sensitive-scope verification for public users. Daily YouTube Data API quotas (~10,000 units/day default) apply.
-- **Instagram Reels**: Requires owner-provided `META_APP_ID` and `META_APP_SECRET`, Meta App Review for publishing/insights/comments scopes, and an **Instagram Professional (Business or Creator) account linked to a Facebook Page**. Personal Instagram accounts are unsupported by Meta Graph API. Video publishing also requires a publicly reachable HTTPS signed media URL (`APP_URL`).
-- **TikTok**: Requires owner-provided `TIKTOK_CLIENT_KEY` and `TIKTOK_CLIENT_SECRET` and Content Posting API approval. Until `TIKTOK_APP_AUDITED=true` is set after passing TikTok's official audit, Creator OS strictly restricts official TikTok uploads to **`SELF_ONLY` (private draft)** privacy. TikTok comment replies are not supported by the standard API and honestly return `501 CAPABILITY_UNSUPPORTED`.
+## 1. Unprovisioned Cloud Infrastructure (Owner Action Required)
+- **PostgreSQL (`Cloud SQL`)**: Relational migrations (`migrations/0001_initial_schema.sql`), `FOR UPDATE SKIP LOCKED` job claiming, `PostgresRateLimitStore`, and the JSON→PostgreSQL migration utility are implemented and contract-tested, but no live Cloud SQL instance has been provisioned yet. Until `PERSISTENCE_DRIVER=postgres` is configured, the app runs against local `$DATA_DIR/store.json`.
+- **Google Cloud Storage (`GCS`)**: `GcsObjectStorageAdapter` is implemented, but no live private GCS bucket is provisioned yet. Local private disk storage (`$DATA_DIR/media/`) is active by default.
+- **Google Cloud Tasks / Cloud Scheduler**: `taskDispatcher.ts` supports Cloud Tasks HTTP push dispatch, but until a live queue is provisioned (`TASK_DISPATCH_MODE=cloud_tasks`), jobs run asynchronously via the in-process worker engine.
+- **Container Engine Build**: `Dockerfile` and `.dockerignore` are authored and wired into `.github/workflows/ci.yml`; the sandbox environment does not run a Docker daemon, so live `docker build` verification runs in GitHub Actions CI or on the owner's Docker host.
 
-## 2. Optional AI Provider Boundary
-- AI Assistance (`AI_GATEWAY` / `AI_ASSISTED` metadata) remains **`NOT_CONFIGURED`** and disabled by default. No Gemini, OpenAI, Anthropic, or external model calls occur unless the owner explicitly configures server-side provider secrets and enables AI mode per workspace.
+## 2. External Social Platform Credentials & App Approvals
+- **YouTube, Instagram Professional & TikTok OAuth**: Server credentials are intentionally absent by default. Until configured and external platform reviews pass (Google OAuth verification, Meta App Review with Facebook Page–linked Instagram Professional account, TikTok Content Posting API audit), **Official API** delivery remains locked per platform and **Manual Upload Handoff** remains the active default.
+- **TikTok Comment Inbox**: TikTok's public creator APIs do not provide comment inbox read/reply endpoints; Creator OS honestly skips TikTok during comment sync and surfaces this limitation in the UI.
+- **TikTok Unaudited Direct Post**: Until `TIKTOK_APP_AUDITED=true` is set after passing TikTok's audit, Direct Post blocks non-`SELF_ONLY` visibility (`403 TIKTOK_AUDIT_REQUIRED`).
 
-## 3. File-Backed Persistence Scaling Boundary
-- The current v2.2 persistence engine uses atomic file-backed JSON storage (`.data/store.json`) and local private file uploads (`.data/uploads/`). This is reliable for single-instance servers or Cloud Run deployments backed by a mounted persistent volume (`DATA_DIR`), and includes automated backups and restore.
-- For multi-region horizontal auto-scaling across concurrent stateless replicas, migrating `.data/store.json` to a managed transactional database (Cloud SQL / Firestore) and `.data/uploads/` to Cloud Storage buckets is recommended as the next infrastructure step.
-
-## 4. External Infrastructure Deployment
-- A production `Dockerfile` and Cloud Run deployment runbook are included and the production bundle builds cleanly (`vite build`), while final Cloud Run provisioning, Secret Manager binding, and custom domain DNS remain owner-executed cloud operations.
+## 3. Out-of-Scope / Optional Integrations
+- **Transactional Email Delivery**: Collaborator invitations generate cryptographic one-time invite links/tokens displayed once to the inviter with an explicit notice that outbound email delivery is not configured. Recipients accept invitations via the invite link or Settings → Team token acceptance form.
+- **Optional AI Assistance**: Disabled by default (`AI_PROVIDER_ENABLED=false` / `NOT_CONFIGURED`). No AI calls occur unless server-side credentials are injected and the workspace owner explicitly enables AI mode.

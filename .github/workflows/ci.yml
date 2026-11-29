@@ -1,0 +1,45 @@
+name: Creator OS CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun (pinned to match Dockerfile)
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+
+      - name: Setup Node.js (for tsx / node:test compatibility)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install dependencies (strict lockfile)
+        run: bun install --frozen-lockfile
+
+      - name: TypeScript typecheck
+        run: npm run typecheck
+
+      - name: ESLint check
+        run: npm run lint
+
+      - name: Unit, integration, and personal-production test suites
+        run: npm test
+
+      - name: Production Vite build
+        run: npm run build
+
+      - name: Dependency vulnerability audit (all severities)
+        run: bun audit
+
+      - name: Verify production Docker image builds cleanly
+        run: docker build -t creator-os:ci .

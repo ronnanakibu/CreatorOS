@@ -28,18 +28,26 @@ import type {
 import {
   clearSessionCookie,
   createAssetAccessToken,
+  CSRF_COOKIE_NAME,
+  generateCsrfToken,
   generateOpaqueSessionSecret,
-  hashPassword,
+  hashCsrfToken,
+  hashInvitationToken,
+  hashPasswordAsync,
   hashSessionToken,
+  isDemoAccessEnabled,
+  isRegistrationEnabled,
   parseCookies,
   SESSION_COOKIE_NAME,
+  setCsrfCookie,
   setSessionCookie,
   verifyAssetAccessToken,
   verifyCsrfForCookieMutation,
-  verifyPassword,
+  verifyOriginForPreAuthMutation,
+  verifyPasswordAsync,
   verifySessionToken,
 } from '../auth/security';
-import { defaultWorkspaceQuotas } from '../auth/rbac';
+import { checkQuotaLimit, defaultWorkspaceQuotas } from '../auth/rbac';
 import { assertAIProviderEnabled, getAIProviderStatus } from '../services/aiBoundary';
 import {
   applyManualMetadataEdit,
@@ -52,17 +60,26 @@ import {
   validateManualPublishReadiness,
   validatePlatformMetadata,
 } from '../services/domainLogic';
+import { getObjectStorageAdapter } from '../services/objectStorage';
 import {
   getPlatformIntegrationsSnapshot,
   isOfficialApiAvailableForPlatform,
 } from '../services/socialCapabilities';
 import type { HttpTransport } from '../services/socialAdapters';
 import {
+  getDataDir,
   MAX_UPLOAD_BYTES,
-  persistUploadedFile,
   resolveSafeStoragePath,
-  validateUploadedFile,
+  safeUnlink,
+  validateUploadedFileAsync,
 } from '../services/storage';
+import { getTaskDispatcherHealth, verifyWorkerDispatchAuth } from '../services/taskDispatcher';
+import {
+  drainDueBackgroundJobs,
+  executeNextBackgroundJob,
+  getLocalWorkerHealth,
+  runSchedulerTick,
+} from '../services/workerEngine';
 import {
   appendActivityEvent,
   appendAuditEvent,
@@ -74,10 +91,13 @@ import {
   getStorePath,
   loadState,
   newId,
+  releaseInFlightStorageBytes,
+  reserveInFlightStorageBytes,
   saveState,
   toPublicSocialConnection,
 } from '../store/repository';
 import {
+  acceptInvitationSchema,
   assetUploadMetadataSchema,
   channelProfileSchema,
   confirmManualPublishSchema,
@@ -152,14 +172,117 @@ function getReqOrigin(req: Request): string {
   return `${proto}://${host}`;
 }
 
+export async function getReadinessReport(): Promise<{
+  ready: boolean;
+  version: string;
+  persistence: {
+    driver: 'json' | 'postgres';
+    ready: boolean;
+    schemaVersion: number | null;
+    workspacesCount: number;
+    detail: string;
+  };
+  objectStorage: {
+    driver: 'local' | 'gcs';
+    ready: boolean;
+    status: string;
+    detail: string;
+  };
+  taskDispatcher: {
+    mode: 'local' | 'cloud_tasks';
+    ready: boolean;
+    status: string;
+    detail: string;
+  };
+  deploymentMode: 'PERSONAL_SINGLE_INSTANCE';
+  localWorker: ReturnType<typeof getLocalWorkerHealth>;
+  optionalIntegrations: {
+    aiProvider: string;
+  };
+  timestamp: string;
+}> {
+  const rawDriver = (process.env.PERSISTENCE_DRIVER || 'json').trim().toLowerCase();
+  const driver = rawDriver === 'json' ? ('json' as const) : (rawDriver as 'postgres' | 'json');
+
+  let persistenceReady = false;
+  let schemaVersion: number | null = null;
+  let workspacesCount = 0;
+  let persistenceDetail = '';
+
+  if (driver !== 'json') {
+    persistenceReady = false;
+    persistenceDetail = `PERSISTENCE_DRIVER="${driver}" is unsupported in personal single-instance mode (use PERSISTENCE_DRIVER=json).`;
+  } else {
+    try {
+      const dataDir = getDataDir();
+      fs.mkdirSync(dataDir, { recursive: true });
+      // Real write -> atomic rename -> unlink probe verifying DATA_DIR durability
+      const probeSrc = path.join(dataDir, `.ready-probe-${process.pid}-${Date.now()}.tmp`);
+      const probeDst = path.join(dataDir, `.ready-probe-${process.pid}-${Date.now()}.ren`);
+      fs.writeFileSync(probeSrc, 'ok', 'utf8');
+      fs.renameSync(probeSrc, probeDst);
+      safeUnlink(probeDst);
+
+      const st = loadState();
+      const storePath = getStorePath();
+      fs.accessSync(storePath, fs.constants.R_OK | fs.constants.W_OK);
+      persistenceReady = true;
+      schemaVersion = st.schemaVersion;
+      workspacesCount = st.workspaces.length;
+      persistenceDetail = `Local JSON store readable/writable with atomic rename verified in ${dataDir}.`;
+    } catch (err) {
+      persistenceReady = false;
+      persistenceDetail = err instanceof Error ? err.message : 'Local store unavailable.';
+    }
+  }
+
+  let objectStorage;
+  try {
+    objectStorage = await getObjectStorageAdapter().checkHealth();
+  } catch (err) {
+    objectStorage = {
+      driver: ((process.env.OBJECT_STORAGE_DRIVER || 'local').trim().toLowerCase() === 'gcs'
+        ? 'gcs'
+        : 'local') as 'local' | 'gcs',
+      ready: false,
+      status: 'NOT_PROVISIONED' as const,
+      detail: err instanceof Error ? err.message : 'Object storage driver invalid.',
+    };
+  }
+  const taskDispatcher = getTaskDispatcherHealth();
+  const localWorker = getLocalWorkerHealth();
+  const ready = persistenceReady && objectStorage.ready && taskDispatcher.ready;
+
+  return {
+    ready,
+    version: '2.4.0-personal',
+    deploymentMode: 'PERSONAL_SINGLE_INSTANCE',
+    persistence: {
+      driver,
+      ready: persistenceReady,
+      schemaVersion,
+      workspacesCount,
+      detail: persistenceDetail,
+    },
+    objectStorage,
+    taskDispatcher,
+    localWorker,
+    optionalIntegrations: {
+      aiProvider: getAIProviderStatus().status,
+    },
+    timestamp: new Date().toISOString(),
+  };
+}
+
 function issuePersistedSession(
   req: Request,
   res: Response,
   user: { id: string; email: string },
   isDemoSession: boolean
-): string {
+): { token: string; csrfToken: string } {
   const state = loadState();
-  const { sessionId, rawToken, tokenHash, expiresAt } = generateOpaqueSessionSecret();
+  const { sessionId, rawToken, tokenHash, csrfToken, csrfTokenHash, expiresAt } =
+    generateOpaqueSessionSecret();
   const now = new Date().toISOString();
   state.sessions.unshift({
     id: sessionId,
@@ -167,6 +290,7 @@ function issuePersistedSession(
     email: user.email,
     isDemoSession,
     tokenHash,
+    csrfTokenHash,
     userAgent: String(req.headers['user-agent'] || 'CreatorOS Client').slice(0, 180),
     createdAt: now,
     lastActiveAt: now,
@@ -178,8 +302,8 @@ function issuePersistedSession(
     state.sessions = state.sessions.slice(0, 200);
   }
   saveState(state);
-  setSessionCookie(req, res, rawToken);
-  return rawToken;
+  setSessionCookie(req, res, rawToken, csrfToken);
+  return { token: rawToken, csrfToken };
 }
 
 function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction) {
@@ -201,15 +325,6 @@ function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunctio
     return sendError(res, 401, 'UNAUTHORIZED', 'Authentication required. Please sign in.');
   }
 
-  if (usedCookie && !verifyCsrfForCookieMutation(req)) {
-    return sendError(
-      res,
-      403,
-      'CSRF_VERIFICATION_FAILED',
-      'Cross-site request blocked. Include X-Requested-With header or matching Origin.'
-    );
-  }
-
   const state = loadState();
   const nowMs = Date.now();
   const tokenHash = hashSessionToken(rawToken);
@@ -224,6 +339,20 @@ function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunctio
         'Your session has expired or been signed out. Please sign in again.'
       );
     }
+
+    // Enforce per-session cryptographic CSRF token + Origin + Sec-Fetch-Site for cookie mutations (SEC-02)
+    if (usedCookie) {
+      const csrfCheck = verifyCsrfForCookieMutation(req, persisted.csrfTokenHash);
+      if (!csrfCheck.ok) {
+        return sendError(
+          res,
+          403,
+          'CSRF_VERIFICATION_FAILED',
+          csrfCheck.reason || 'Cross-site request blocked. Provide valid X-CSRF-Token header.'
+        );
+      }
+    }
+
     const user = state.users.find((u) => u.id === persisted.userId);
     if (!user) {
       return sendError(res, 401, 'USER_NOT_FOUND', 'Account not found.');
@@ -238,7 +367,19 @@ function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunctio
     return next();
   }
 
-  // Fallback for legacy HMAC tokens (if any)
+  // Fallback for legacy HMAC tokens (Bearer-only for mutations; cookie mutations require persisted session CSRF)
+  if (usedCookie) {
+    const csrfCheck = verifyCsrfForCookieMutation(req, null);
+    if (!csrfCheck.ok) {
+      return sendError(
+        res,
+        403,
+        'CSRF_VERIFICATION_FAILED',
+        csrfCheck.reason || 'Session CSRF state is missing; refresh session and retry.'
+      );
+    }
+  }
+
   const payload = verifySessionToken(rawToken);
   if (!payload) {
     return sendError(res, 401, 'SESSION_INVALID', 'Your session has expired or is invalid. Please sign in again.');
@@ -291,38 +432,81 @@ function requireWorkspaceMember(req: AuthenticatedRequest, res: Response, next: 
 export function createApiRouter(options: { httpTransport?: HttpTransport } = {}): express.Router {
   const router = express.Router();
 
-  // Health & Readiness endpoints
-  router.get('/health', (_req, res) => {
+  // Health & Readiness endpoints (API-02)
+  router.get(['/health', '/healthz'], (_req, res) => {
     res.json({
       status: 'ok',
-      version: '2.2.0-rc',
+      version: '2.4.0-personal',
       mode: 'MANUAL_FIRST',
+      deploymentMode: 'PERSONAL_SINGLE_INSTANCE',
       aiProvider: getAIProviderStatus().status,
       timestamp: new Date().toISOString(),
     });
   });
 
-  router.get('/ready', (_req, res) => {
-    try {
-      const state = loadState();
-      const storeReadable = fs.existsSync(getStorePath());
-      res.json({
-        ready: storeReadable,
-        schemaVersion: state.schemaVersion,
-        workspacesCount: state.workspaces.length,
-        aiProvider: getAIProviderStatus().status,
-        timestamp: new Date().toISOString(),
-      });
-    } catch (err) {
-      return sendError(res, 503, 'NOT_READY', (err as Error).message || 'Store not ready.');
+  router.get(['/ready', '/readyz'], async (_req, res) => {
+    const report = await getReadinessReport();
+    return res.status(report.ready ? 200 : 503).json(report);
+  });
+
+  // Public auth capability discovery for LoginPage (registration & demo gating in personal mode)
+  router.get('/auth/config', (_req, res) => {
+    return res.json({
+      registrationEnabled: isRegistrationEnabled(process.env),
+      demoEnabled: isDemoAccessEnabled(process.env),
+      deploymentMode: 'PERSONAL_SINGLE_INSTANCE',
+    });
+  });
+
+  // Internal worker & scheduler dispatch endpoints (JOB-01 — authenticated)
+  router.post('/internal/worker/dispatch', async (req, res) => {
+    if (!verifyWorkerDispatchAuth(req.headers)) {
+      return sendError(res, 401, 'WORKER_AUTH_REQUIRED', 'Unauthorized worker dispatch request.');
     }
+    const targetJobId = typeof req.body?.jobId === 'string' ? req.body.jobId.trim() : undefined;
+    if (targetJobId) {
+      const result = await executeNextBackgroundJob({
+        targetJobId,
+        transport: options.httpTransport,
+      });
+      return res.json(result);
+    }
+    const results = await drainDueBackgroundJobs({
+      maxJobs: Number(req.body?.maxJobs) || 10,
+      transport: options.httpTransport,
+    });
+    return res.json({ executedCount: results.length, results });
+  });
+
+  router.post('/internal/scheduler/tick', async (req, res) => {
+    if (!verifyWorkerDispatchAuth(req.headers)) {
+      return sendError(res, 401, 'WORKER_AUTH_REQUIRED', 'Unauthorized scheduler tick request.');
+    }
+    const executeDueJobs = req.body?.executeDueJobs !== false;
+    const result = await runSchedulerTick({
+      executeDueJobs,
+      transport: options.httpTransport,
+    });
+    return res.json(result);
   });
 
   // =========================================================================
-  // AUTH ROUTES (DURABLE SERVER-PERSISTED SESSIONS + HTTPONLY COOKIES)
+  // AUTH ROUTES (DURABLE SERVER-PERSISTED SESSIONS + HTTPONLY COOKIES + CSRF)
   // =========================================================================
 
-  router.post('/auth/register', (req, res) => {
+  router.post('/auth/register', async (req, res) => {
+    if (!isRegistrationEnabled(process.env)) {
+      return sendError(
+        res,
+        403,
+        'REGISTRATION_DISABLED',
+        'Public registration is disabled on this private instance. Provision the owner account via CLI (npm run bootstrap:owner).'
+      );
+    }
+    const originCheck = verifyOriginForPreAuthMutation(req);
+    if (!originCheck.ok) {
+      return sendError(res, 403, 'ORIGIN_FORBIDDEN', originCheck.reason || 'Cross-site registration blocked.');
+    }
     const parsed = registerSchema.safeParse(req.body);
     if (!parsed.success) {
       return sendError(res, 400, 'VALIDATION_ERROR', parsed.error.issues[0]?.message || 'Invalid registration data', parsed.error.flatten());
@@ -335,7 +519,7 @@ export function createApiRouter(options: { httpTransport?: HttpTransport } = {})
     }
 
     const now = new Date().toISOString();
-    const { hash, salt } = hashPassword(password);
+    const { hash, salt } = await hashPasswordAsync(password);
     const userId = newId('usr');
     const newUser = {
       id: userId,
@@ -381,20 +565,8 @@ export function createApiRouter(options: { httpTransport?: HttpTransport } = {})
       joinedAt: now,
     });
 
-    // Accept any pending workspace invitations for this email automatically
-    for (const inv of state.invitations) {
-      if (inv.email.toLowerCase() === normalizedEmail && inv.status === 'PENDING') {
-        inv.status = 'ACCEPTED';
-        if (!state.members.some((m) => m.workspaceId === inv.workspaceId && m.userId === userId)) {
-          state.members.push({
-            workspaceId: inv.workspaceId,
-            userId,
-            role: inv.role,
-            joinedAt: now,
-          });
-        }
-      }
-    }
+    // NOTE (SEC-05): Pending invitations are NEVER auto-accepted by email match on signup.
+    // Invited recipients must explicitly accept via single-use invitation token at POST /api/v1/invitations/accept.
 
     appendAuditEvent(state, {
       workspaceId,
@@ -408,17 +580,22 @@ export function createApiRouter(options: { httpTransport?: HttpTransport } = {})
     });
 
     saveState(state);
-    const token = issuePersistedSession(req, res, { id: userId, email: normalizedEmail }, false);
+    const { token, csrfToken } = issuePersistedSession(req, res, { id: userId, email: normalizedEmail }, false);
     const memberWsIds = new Set(state.members.filter((m) => m.userId === userId).map((m) => m.workspaceId));
     const workspaces = state.workspaces.filter((w) => memberWsIds.has(w.id) && !w.isDemo);
     return res.status(201).json({
       token,
+      csrfToken,
       user: toPublicUser(newUser),
       workspaces,
     });
   });
 
-  router.post('/auth/login', (req, res) => {
+  router.post('/auth/login', async (req, res) => {
+    const originCheck = verifyOriginForPreAuthMutation(req);
+    if (!originCheck.ok) {
+      return sendError(res, 403, 'ORIGIN_FORBIDDEN', originCheck.reason || 'Cross-site sign-in blocked.');
+    }
     const parsed = loginSchema.safeParse(req.body);
     if (!parsed.success) {
       return sendError(res, 400, 'VALIDATION_ERROR', 'Enter a valid email and password.');
@@ -427,7 +604,11 @@ export function createApiRouter(options: { httpTransport?: HttpTransport } = {})
     const normalizedEmail = email.toLowerCase();
     const state = loadState();
     const user = state.users.find((u) => u.email.toLowerCase() === normalizedEmail);
-    if (!user || user.id === DEMO_USER_ID || !verifyPassword(password, user.passwordHash, user.passwordSalt)) {
+    const passwordValid =
+      user && user.id !== DEMO_USER_ID
+        ? await verifyPasswordAsync(password, user.passwordHash, user.passwordSalt)
+        : false;
+    if (!user || !passwordValid) {
       return sendError(res, 401, 'INVALID_CREDENTIALS', 'Invalid email or password.');
     }
 
@@ -448,24 +629,38 @@ export function createApiRouter(options: { httpTransport?: HttpTransport } = {})
       saveState(state);
     }
 
-    const token = issuePersistedSession(req, res, { id: user.id, email: user.email }, false);
+    const { token, csrfToken } = issuePersistedSession(req, res, { id: user.id, email: user.email }, false);
     return res.json({
       token,
+      csrfToken,
       user: toPublicUser(user),
       workspaces,
     });
   });
 
   router.post('/auth/demo', (req, res) => {
+    if (!isDemoAccessEnabled(process.env)) {
+      return sendError(
+        res,
+        403,
+        'DEMO_DISABLED',
+        'Demo workspace access is disabled in production on this private instance.'
+      );
+    }
+    const originCheck = verifyOriginForPreAuthMutation(req);
+    if (!originCheck.ok) {
+      return sendError(res, 403, 'ORIGIN_FORBIDDEN', originCheck.reason || 'Cross-site demo session blocked.');
+    }
     const state = loadState();
     const demoUser = state.users.find((u) => u.id === DEMO_USER_ID);
     const demoWs = state.workspaces.find((w) => w.id === DEMO_WORKSPACE_ID);
     if (!demoUser || !demoWs) {
       return sendError(res, 500, 'DEMO_UNAVAILABLE', 'Demo workspace could not be loaded.');
     }
-    const token = issuePersistedSession(req, res, { id: demoUser.id, email: demoUser.email }, true);
+    const { token, csrfToken } = issuePersistedSession(req, res, { id: demoUser.id, email: demoUser.email }, true);
     return res.json({
       token,
+      csrfToken,
       user: toPublicUser(demoUser),
       workspaces: [demoWs],
     });
@@ -572,18 +767,35 @@ export function createApiRouter(options: { httpTransport?: HttpTransport } = {})
     const cookies = parseCookies(req.headers.cookie);
     const cookieToken = cookies[SESSION_COOKIE_NAME];
     if (!cookieToken) {
-      return res.json({ authenticated: false, user: null, isDemoSession: false, workspaces: [] });
+      return res.json({ authenticated: false, user: null, isDemoSession: false, workspaces: [], csrfToken: null });
     }
     const tokenHash = hashSessionToken(cookieToken);
     const state = loadState();
     const session = state.sessions.find((s) => s.tokenHash === tokenHash && !s.revokedAt);
     if (!session || new Date(session.expiresAt).getTime() <= Date.now()) {
-      return res.json({ authenticated: false, user: null, isDemoSession: false, workspaces: [] });
+      return res.json({ authenticated: false, user: null, isDemoSession: false, workspaces: [], csrfToken: null });
     }
     const user = state.users.find((u) => u.id === session.userId);
     if (!user) {
-      return res.json({ authenticated: false, user: null, isDemoSession: false, workspaces: [] });
+      return res.json({ authenticated: false, user: null, isDemoSession: false, workspaces: [], csrfToken: null });
     }
+
+    // Ensure session has a bound CSRF token and matching cookie
+    const existingCsrfCookie = cookies[CSRF_COOKIE_NAME];
+    let csrfToken: string;
+    if (
+      session.csrfTokenHash &&
+      existingCsrfCookie &&
+      hashCsrfToken(existingCsrfCookie) === session.csrfTokenHash
+    ) {
+      csrfToken = existingCsrfCookie;
+    } else {
+      const generated = generateCsrfToken();
+      session.csrfTokenHash = generated.csrfTokenHash;
+      csrfToken = generated.csrfToken;
+      setCsrfCookie(req, res, csrfToken);
+    }
+
     session.lastActiveAt = new Date().toISOString();
     saveState(state);
     const memberWsIds = new Set(state.members.filter((m) => m.userId === user.id).map((m) => m.workspaceId));
@@ -592,6 +804,7 @@ export function createApiRouter(options: { httpTransport?: HttpTransport } = {})
     );
     return res.json({
       authenticated: true,
+      csrfToken,
       user: toPublicUser(user),
       isDemoSession: session.isDemoSession,
       workspaces,
@@ -599,7 +812,85 @@ export function createApiRouter(options: { httpTransport?: HttpTransport } = {})
   });
 
   // =========================================================================
-  // PRIVATE SIGNED ASSET STREAMING (NO PUBLIC URLS)
+  // EXPLICIT RECIPIENT-BOUND INVITATION ACCEPTANCE (SEC-05)
+  // =========================================================================
+
+  router.post('/invitations/accept', requireAuth, (req: AuthenticatedRequest, res) => {
+    if (req.authUser!.isDemoSession) {
+      return sendError(res, 403, 'DEMO_RESTRICTED', 'Sign in with a live account to accept workspace invitations.');
+    }
+    const parsed = acceptInvitationSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return sendError(res, 400, 'VALIDATION_ERROR', parsed.error.issues[0]?.message || 'Provide a valid invitation token.');
+    }
+
+    const tokenHash = hashInvitationToken(parsed.data.token);
+    const state = loadState();
+    const invitation = state.invitations.find((inv) => inv.tokenHash === tokenHash);
+    if (!invitation) {
+      return sendError(res, 404, 'INVITATION_NOT_FOUND', 'Invitation token is invalid or unrecognized.');
+    }
+    if (invitation.status !== 'PENDING') {
+      return sendError(res, 409, 'INVITATION_NOT_PENDING', `This invitation has already been ${invitation.status.toLowerCase()}.`);
+    }
+    if (new Date(invitation.expiresAt).getTime() <= Date.now()) {
+      invitation.status = 'EXPIRED';
+      saveState(state);
+      return sendError(res, 410, 'INVITATION_EXPIRED', 'This invitation token has expired. Ask a workspace owner to send a new invitation.');
+    }
+
+    if (invitation.email.toLowerCase() !== req.authUser!.email.toLowerCase()) {
+      return sendError(
+        res,
+        403,
+        'INVITATION_EMAIL_MISMATCH',
+        'This invitation was issued to a different email address. Sign in with the invited email account.'
+      );
+    }
+
+    const workspace = state.workspaces.find((w) => w.id === invitation.workspaceId && !w.isDemo);
+    if (!workspace) {
+      return sendError(res, 404, 'WORKSPACE_NOT_FOUND', 'Target workspace no longer exists.');
+    }
+
+    const now = new Date().toISOString();
+    let membership = state.members.find(
+      (m) => m.workspaceId === workspace.id && m.userId === req.authUser!.id
+    );
+    if (!membership) {
+      membership = {
+        workspaceId: workspace.id,
+        userId: req.authUser!.id,
+        role: invitation.role,
+        joinedAt: now,
+      };
+      state.members.push(membership);
+    }
+    invitation.status = 'ACCEPTED';
+    invitation.acceptedAt = now;
+    invitation.acceptedByUserId = req.authUser!.id;
+
+    appendAuditEvent(state, {
+      workspaceId: workspace.id,
+      actorId: req.authUser!.id,
+      actorEmail: req.authUser!.email,
+      action: 'INVITATION_ACCEPTED',
+      entityType: 'invitation',
+      entityId: invitation.id,
+      summary: `${req.authUser!.email} explicitly accepted workspace invitation as ${invitation.role}.`,
+      metadata: { role: invitation.role },
+    });
+    saveState(state);
+
+    return res.json({
+      accepted: true,
+      workspace,
+      membership,
+    });
+  });
+
+  // =========================================================================
+  // PRIVATE SIGNED ASSET STREAMING (NO PUBLIC URLS + RFC 9110 416 RANGE)
   // =========================================================================
 
   router.get('/assets/stream', (req, res) => {
@@ -629,17 +920,43 @@ export function createApiRouter(options: { httpTransport?: HttpTransport } = {})
 
       const range = req.headers.range;
       if (range && payload.disposition === 'inline') {
-        const match = /^bytes=(\d*)-(\d*)$/.exec(range);
-        if (match) {
-          const start = match[1] ? parseInt(match[1], 10) : 0;
-          const end = match[2] ? Math.min(parseInt(match[2], 10), stat.size - 1) : stat.size - 1;
-          if (start <= end && start < stat.size) {
-            res.status(206);
-            res.setHeader('Content-Range', `bytes ${start}-${end}/${stat.size}`);
-            res.setHeader('Content-Length', String(end - start + 1));
-            return fs.createReadStream(absPath, { start, end }).pipe(res);
-          }
+        const match = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
+        if (!match || (!match[1] && !match[2])) {
+          res.status(416);
+          res.setHeader('Content-Range', `bytes */${stat.size}`);
+          return res.end();
         }
+        let start: number;
+        let end: number;
+        if (!match[1] && match[2]) {
+          // Suffix byte range: bytes=-N
+          const suffix = parseInt(match[2], 10);
+          if (!Number.isFinite(suffix) || suffix <= 0 || stat.size === 0) {
+            res.status(416);
+            res.setHeader('Content-Range', `bytes */${stat.size}`);
+            return res.end();
+          }
+          start = Math.max(0, stat.size - suffix);
+          end = stat.size - 1;
+        } else {
+          start = parseInt(match[1], 10);
+          end = match[2] ? Math.min(parseInt(match[2], 10), stat.size - 1) : stat.size - 1;
+        }
+        if (
+          !Number.isFinite(start) ||
+          !Number.isFinite(end) ||
+          start < 0 ||
+          start >= stat.size ||
+          start > end
+        ) {
+          res.status(416);
+          res.setHeader('Content-Range', `bytes */${stat.size}`);
+          return res.end();
+        }
+        res.status(206);
+        res.setHeader('Content-Range', `bytes ${start}-${end}/${stat.size}`);
+        res.setHeader('Content-Length', String(end - start + 1));
+        return fs.createReadStream(absPath, { start, end }).pipe(res);
       }
       res.setHeader('Content-Length', String(stat.size));
       return fs.createReadStream(absPath).pipe(res);
@@ -1249,11 +1566,28 @@ export function createApiRouter(options: { httpTransport?: HttpTransport } = {})
       return sendError(res, 400, 'VALIDATION_ERROR', parsed.error.issues[0]?.message || 'Invalid project data');
     }
     const state = loadState();
+    const wsId = req.workspace!.id;
     const now = new Date().toISOString();
-    const defaultChannel = state.channels.find((c) => c.workspaceId === req.workspace!.id) || null;
+    if (parsed.data.channelId) {
+      const validChannel = state.channels.find(
+        (c) => c.id === parsed.data.channelId && c.workspaceId === wsId
+      );
+      if (!validChannel) {
+        return sendError(res, 404, 'CHANNEL_NOT_FOUND', 'Selected channel does not belong to this workspace.');
+      }
+    }
+    if (parsed.data.sourceIdeaId) {
+      const validIdea = state.ideas.find(
+        (i) => i.id === parsed.data.sourceIdeaId && i.workspaceId === wsId
+      );
+      if (!validIdea) {
+        return sendError(res, 404, 'IDEA_NOT_FOUND', 'Source idea does not belong to this workspace.');
+      }
+    }
+    const defaultChannel = state.channels.find((c) => c.workspaceId === wsId) || null;
     const project: ContentProject = {
       id: newId('proj'),
-      workspaceId: req.workspace!.id,
+      workspaceId: wsId,
       channelId: parsed.data.channelId ?? defaultChannel?.id ?? null,
       sourceIdeaId: parsed.data.sourceIdeaId ?? null,
       title: parsed.data.title,
@@ -1353,7 +1687,7 @@ export function createApiRouter(options: { httpTransport?: HttpTransport } = {})
       validations,
       publishJobs,
       activityEvents,
-      aiProvider: getAIProviderStatus(),
+      aiProvider: getAIProviderStatus(req.workspace),
     });
   });
 
@@ -1362,19 +1696,29 @@ export function createApiRouter(options: { httpTransport?: HttpTransport } = {})
     if (!parsed.success) {
       return sendError(res, 400, 'VALIDATION_ERROR', parsed.error.issues[0]?.message || 'Invalid project update');
     }
-    if (parsed.data.contentAssistanceMode === 'AI_GATEWAY' && !getAIProviderStatus().enabled) {
+    if (parsed.data.contentAssistanceMode === 'AI_GATEWAY' && !getAIProviderStatus(req.workspace).enabled) {
       return sendError(
         res,
         409,
         'AI_PROVIDER_NOT_CONFIGURED',
-        'AI API/Gateway mode is not configured. Project remains in Manual mode with all edits preserved.'
+        'AI API/Gateway mode is not configured or kill-switched. Project remains in Manual mode with all edits preserved.'
       );
     }
     const state = loadState();
+    const wsId = req.workspace!.id;
     const project = state.projects.find(
-      (p) => p.id === req.params.projectId && p.workspaceId === req.workspace!.id
+      (p) => p.id === req.params.projectId && p.workspaceId === wsId
     );
     if (!project) return sendError(res, 404, 'PROJECT_NOT_FOUND', 'Content project not found.');
+
+    if (parsed.data.channelId) {
+      const validChannel = state.channels.find(
+        (c) => c.id === parsed.data.channelId && c.workspaceId === wsId
+      );
+      if (!validChannel) {
+        return sendError(res, 404, 'CHANNEL_NOT_FOUND', 'Selected channel does not belong to this workspace.');
+      }
+    }
 
     const prevStatus = project.status;
     Object.assign(project, parsed.data, {
@@ -1531,7 +1875,24 @@ export function createApiRouter(options: { httpTransport?: HttpTransport } = {})
     );
     if (!claim) return sendError(res, 404, 'CLAIM_NOT_FOUND', 'Research claim not found.');
 
-    const nextSourceIds = parsed.data.sourceIds ?? claim.sourceIds;
+    let nextSourceIds = claim.sourceIds;
+    if (parsed.data.sourceIds !== undefined) {
+      const validSourceIds = new Set(
+        state.researchSources
+          .filter((s) => s.projectId === req.params.projectId && s.workspaceId === wsId)
+          .map((s) => s.id)
+      );
+      const foreignSource = parsed.data.sourceIds.find((id) => !validSourceIds.has(id));
+      if (foreignSource) {
+        return sendError(
+          res,
+          404,
+          'SOURCE_NOT_FOUND',
+          'Referenced research source does not belong to this project or workspace.'
+        );
+      }
+      nextSourceIds = parsed.data.sourceIds;
+    }
     const nextStatus = parsed.data.verificationStatus ?? claim.verificationStatus;
     if (nextStatus === 'VERIFIED' && nextSourceIds.length === 0) {
       return sendError(
@@ -1542,7 +1903,10 @@ export function createApiRouter(options: { httpTransport?: HttpTransport } = {})
       );
     }
 
-    Object.assign(claim, parsed.data, { updatedAt: new Date().toISOString() });
+    Object.assign(claim, parsed.data, {
+      sourceIds: nextSourceIds,
+      updatedAt: new Date().toISOString(),
+    });
     saveState(state);
     return res.json({ claim });
   });
@@ -1731,7 +2095,7 @@ export function createApiRouter(options: { httpTransport?: HttpTransport } = {})
       const switched = switchVariantAuthoringMode(
         variant,
         parsed.data.authoringMode,
-        getAIProviderStatus().enabled,
+        getAIProviderStatus(req.workspace).enabled,
         req.authUser!.id,
         now
       );
@@ -1753,6 +2117,14 @@ export function createApiRouter(options: { httpTransport?: HttpTransport } = {})
 
     let approvalInvalidated = false;
     if (parsed.data.manual) {
+      if (parsed.data.manual.coverAssetId) {
+        const validCover = state.assets.find(
+          (a) => a.id === parsed.data.manual!.coverAssetId && a.workspaceId === wsId && !a.deletedAt
+        );
+        if (!validCover) {
+          return sendError(res, 404, 'ASSET_NOT_FOUND', 'Selected cover asset does not belong to this workspace.');
+        }
+      }
       const applied = applyManualMetadataEdit(variant, parsed.data.manual, req.authUser!.id, now);
       variant = applied.variant;
       approvalInvalidated = applied.approvalInvalidated;
@@ -1821,114 +2193,152 @@ export function createApiRouter(options: { httpTransport?: HttpTransport } = {})
     return res.json({ assets });
   });
 
-  wsRouter.post('/assets/upload', (req: AuthenticatedRequest, res) => {
-    upload.single('file')(req, res, (uploadErr) => {
+  wsRouter.post('/assets/upload', requirePermission('assets:write'), (req: AuthenticatedRequest, res) => {
+    upload.single('file')(req, res, async (uploadErr) => {
       if (uploadErr) {
+        if (req.file?.path) safeUnlink(req.file.path);
         return sendError(res, 400, 'UPLOAD_ERROR', uploadErr.message || 'File upload failed.');
       }
       if (!req.file) {
         return sendError(res, 400, 'NO_FILE', 'Attach a file to upload.');
       }
 
-      const cleanupTemp = () => {
-        try {
-          if (req.file && fs.existsSync(req.file.path)) fs.unlinkSync(req.file.path);
-        } catch {
-          // ignore
-        }
-      };
-
-      const metaParsed = assetUploadMetadataSchema.safeParse({
-        projectId: req.body.projectId || null,
-        platformTarget: req.body.platformTarget || 'all',
-        assetType: req.body.assetType || 'MASTER_VIDEO',
-        notes: req.body.notes || '',
-        durationSec: req.body.durationSec ? Number(req.body.durationSec) : null,
-        width: req.body.width ? Number(req.body.width) : null,
-        height: req.body.height ? Number(req.body.height) : null,
-      });
-
-      if (!metaParsed.success) {
-        cleanupTemp();
-        return sendError(res, 400, 'VALIDATION_ERROR', metaParsed.error.issues[0]?.message || 'Invalid asset metadata');
-      }
-
-      const state = loadState();
+      const tempFilePath = req.file.path;
+      const fileSize = req.file.size;
       const wsId = req.workspace!.id;
+      let reservedBytes = 0;
 
-      // Verify project belongs to this workspace if provided
-      if (metaParsed.data.projectId) {
-        const proj = state.projects.find(
-          (p) => p.id === metaParsed.data.projectId && p.workspaceId === wsId
-        );
-        if (!proj) {
-          cleanupTemp();
-          return sendError(res, 404, 'PROJECT_NOT_FOUND', 'Linked project not found in this workspace.');
+      try {
+        const metaParsed = assetUploadMetadataSchema.safeParse({
+          projectId: req.body.projectId || null,
+          platformTarget: req.body.platformTarget || 'all',
+          assetType: req.body.assetType || 'MASTER_VIDEO',
+          notes: req.body.notes || '',
+          durationSec: req.body.durationSec ? Number(req.body.durationSec) : null,
+          width: req.body.width ? Number(req.body.width) : null,
+          height: req.body.height ? Number(req.body.height) : null,
+        });
+
+        if (!metaParsed.success) {
+          return sendError(
+            res,
+            400,
+            'VALIDATION_ERROR',
+            metaParsed.error.issues[0]?.message || 'Invalid asset metadata'
+          );
         }
-      }
 
-      const check = validateUploadedFile(
-        req.file.originalname,
-        req.file.mimetype,
-        req.file.size,
-        req.file.path
-      );
-      if (!check.ok) {
-        cleanupTemp();
-        return sendError(res, 400, 'FILE_VALIDATION_FAILED', check.message);
-      }
+        const state = loadState();
 
-      const assetId = newId('ast');
-      const storageRelPath = persistUploadedFile(req.file.path, wsId, assetId, check.safeExt);
-      const now = new Date().toISOString();
+        // Enforce workspace storage quota atomically with in-flight byte reservation (QUOTA-01)
+        reserveInFlightStorageBytes(wsId, fileSize);
+        reservedBytes = fileSize;
+        const quotas = req.workspace!.quotas || defaultWorkspaceQuotas();
+        const usage = computeWorkspaceUsage(state, wsId);
+        const quotaCheck = checkQuotaLimit(quotas, usage, 'storage', 0);
+        if (!quotaCheck.allowed) {
+          return sendError(
+            res,
+            403,
+            'QUOTA_EXCEEDED',
+            quotaCheck.message || 'Workspace storage quota exceeded.'
+          );
+        }
 
-      const asset: Asset = {
-        id: assetId,
-        workspaceId: wsId,
-        projectId: metaParsed.data.projectId ?? null,
-        platformTarget: metaParsed.data.platformTarget,
-        assetType: metaParsed.data.assetType,
-        originalName: req.file.originalname,
-        mimeType: req.file.mimetype,
-        detectedMimeType: check.detectedMime,
-        sizeBytes: req.file.size,
-        checksumSha256: check.checksumSha256,
-        storageRelPath,
-        width: metaParsed.data.width ?? null,
-        height: metaParsed.data.height ?? null,
-        durationSec: metaParsed.data.durationSec ?? null,
-        notes: metaParsed.data.notes,
-        deletedAt: null,
-        createdAt: now,
-        createdBy: req.authUser!.id,
-      };
+        // Verify project belongs to this workspace if provided
+        if (metaParsed.data.projectId) {
+          const proj = state.projects.find(
+            (p) => p.id === metaParsed.data.projectId && p.workspaceId === wsId
+          );
+          if (!proj) {
+            return sendError(res, 404, 'PROJECT_NOT_FOUND', 'Linked project not found in this workspace.');
+          }
+        }
 
-      state.assets.unshift(asset);
-      if (asset.projectId) {
-        appendActivityEvent(state, {
+        // Streaming authoritative magic-byte & SHA-256 validation (MEDIA-01)
+        const check = await validateUploadedFileAsync(
+          req.file.originalname,
+          req.file.mimetype,
+          fileSize,
+          tempFilePath
+        );
+        if (!check.ok) {
+          return sendError(res, 400, 'FILE_VALIDATION_FAILED', check.message);
+        }
+
+        const assetId = newId('ast');
+        const storageAdapter = getObjectStorageAdapter();
+        const { storageRelPath } = await storageAdapter.putFileFromTemp({
+          tempFilePath,
           workspaceId: wsId,
-          projectId: asset.projectId,
+          assetId,
+          safeExt: check.safeExt,
+          contentType: check.detectedMime,
+        });
+        const now = new Date().toISOString();
+
+        const asset: Asset = {
+          id: assetId,
+          workspaceId: wsId,
+          projectId: metaParsed.data.projectId ?? null,
+          platformTarget: metaParsed.data.platformTarget,
+          assetType: metaParsed.data.assetType,
+          originalName: req.file.originalname,
+          mimeType: req.file.mimetype,
+          detectedMimeType: check.detectedMime,
+          sizeBytes: fileSize,
+          checksumSha256: check.checksumSha256,
+          storageRelPath,
+          width: metaParsed.data.width ?? null,
+          height: metaParsed.data.height ?? null,
+          durationSec: metaParsed.data.durationSec ?? null,
+          notes: metaParsed.data.notes,
+          deletedAt: null,
+          createdAt: now,
+          createdBy: req.authUser!.id,
+        };
+
+        state.assets.unshift(asset);
+        if (asset.projectId) {
+          appendActivityEvent(state, {
+            workspaceId: wsId,
+            projectId: asset.projectId,
+            actorEmail: req.authUser!.email,
+            action: 'ASSET_UPLOADED',
+            summary: `Uploaded ${asset.assetType} "${asset.originalName}" (${Math.round(asset.sizeBytes / 1024)} KB).`,
+          });
+        }
+        appendAuditEvent(state, {
+          workspaceId: wsId,
+          actorId: req.authUser!.id,
           actorEmail: req.authUser!.email,
           action: 'ASSET_UPLOADED',
-          summary: `Uploaded ${asset.assetType} "${asset.originalName}" (${Math.round(asset.sizeBytes / 1024)} KB).`,
+          entityType: 'asset',
+          entityId: asset.id,
+          summary: `Uploaded private asset "${asset.originalName}".`,
+          metadata: {
+            assetType: asset.assetType,
+            sizeBytes: asset.sizeBytes,
+            detectedMime: asset.detectedMimeType,
+            storageDriver: storageAdapter.driver,
+          },
         });
+        saveState(state);
+        return res.status(201).json({ asset });
+      } catch (err) {
+        return sendError(
+          res,
+          500,
+          'ASSET_UPLOAD_FAILED',
+          err instanceof Error ? err.message : 'Unable to store uploaded asset.'
+        );
+      } finally {
+        if (reservedBytes > 0) {
+          releaseInFlightStorageBytes(wsId, reservedBytes);
+        }
+        // Guarantee temporary upload file is removed on every error/abort path (MEDIA-01)
+        safeUnlink(tempFilePath);
       }
-      appendAuditEvent(state, {
-        workspaceId: wsId,
-        actorId: req.authUser!.id,
-        actorEmail: req.authUser!.email,
-        action: 'ASSET_UPLOADED',
-        entityType: 'asset',
-        entityId: asset.id,
-        summary: `Uploaded private asset "${asset.originalName}".`,
-        metadata: {
-          assetType: asset.assetType,
-          sizeBytes: asset.sizeBytes,
-          detectedMime: asset.detectedMimeType,
-        },
-      });
-      saveState(state);
-      return res.status(201).json({ asset });
     });
   });
 
@@ -2026,6 +2436,20 @@ export function createApiRouter(options: { httpTransport?: HttpTransport } = {})
     }
     const state = loadState();
     const wsId = req.workspace!.id;
+
+    // Enforce monthly publish quota on creation (QUOTA-01)
+    const quotas = req.workspace!.quotas || defaultWorkspaceQuotas();
+    const usage = computeWorkspaceUsage(state, wsId);
+    const publishQuotaCheck = checkQuotaLimit(quotas, usage, 'publishes', 1);
+    if (!publishQuotaCheck.allowed) {
+      return sendError(
+        res,
+        403,
+        'QUOTA_EXCEEDED',
+        publishQuotaCheck.message || 'Monthly publishing quota reached for this workspace.'
+      );
+    }
+
     const wsConnections = state.socialConnections.filter((c) => c.workspaceId === wsId);
     if (parsed.data.deliveryMode === 'OFFICIAL_API') {
       const check = isOfficialApiAvailableForPlatform(parsed.data.platform, wsConnections);
@@ -2057,14 +2481,16 @@ export function createApiRouter(options: { httpTransport?: HttpTransport } = {})
       workspaceId: wsId,
       projectId: project.id,
       platform: parsed.data.platform,
-      deliveryMode: 'MANUAL_UPLOAD',
-      publicationMethod: 'MANUAL',
+      deliveryMode: parsed.data.deliveryMode,
+      publicationMethod: parsed.data.deliveryMode === 'OFFICIAL_API' ? 'OFFICIAL_API' : 'MANUAL',
       assetId: parsed.data.assetId,
       variantId: chosenVariant?.id || null,
       variantVersionSnapshot: chosenVariant?.version || null,
       status: 'DRAFT',
       plannedDate: parsed.data.plannedDate,
+      scheduledLocalTime: parsed.data.scheduledLocalTime ?? null,
       timezone: parsed.data.timezone || req.workspace!.timezone || 'UTC',
+      tiktokPublishMode: parsed.data.tiktokPublishMode ?? null,
       handoffExportedAt: null,
       userProvidedPublicUrl: null,
       userProvidedPublishedAt: null,
@@ -2084,7 +2510,7 @@ export function createApiRouter(options: { httpTransport?: HttpTransport } = {})
       projectId: project.id,
       actorEmail: req.authUser!.email,
       action: 'PUBLISH_JOB_CREATED',
-      summary: `Created Manual Upload destination job for ${job.platform}.`,
+      summary: `Created ${job.deliveryMode === 'OFFICIAL_API' ? 'Official API' : 'Manual Upload'} destination job for ${job.platform}.`,
     });
     appendAuditEvent(state, {
       workspaceId: wsId,
@@ -2123,9 +2549,17 @@ export function createApiRouter(options: { httpTransport?: HttpTransport } = {})
     const asset = nextAssetId
       ? state.assets.find((a) => a.id === nextAssetId && a.workspaceId === wsId && !a.deletedAt) || null
       : null;
+    if (parsed.data.assetId && !asset) {
+      return sendError(res, 404, 'ASSET_NOT_FOUND', 'Selected asset does not belong to this workspace.');
+    }
     const variant = nextVariantId
-      ? state.platformVariants.find((v) => v.id === nextVariantId && v.workspaceId === wsId) || null
+      ? state.platformVariants.find(
+          (v) => v.id === nextVariantId && v.workspaceId === wsId && v.projectId === job.projectId
+        ) || null
       : null;
+    if (parsed.data.variantId && !variant) {
+      return sendError(res, 404, 'VARIANT_NOT_FOUND', 'Selected platform variant does not belong to this project/workspace.');
+    }
 
     if (parsed.data.status) {
       if (parsed.data.status === 'MANUALLY_PUBLISHED') {
@@ -2240,6 +2674,39 @@ export function createApiRouter(options: { httpTransport?: HttpTransport } = {})
     const asset = job.assetId
       ? state.assets.find((a) => a.id === job.assetId && a.workspaceId === wsId && !a.deletedAt) || null
       : null;
+
+    // Fail closed BEFORE streaming ZIP headers if an attached asset record or physical media file is missing (v2.4)
+    let resolvedAssetAbsPath: string | null = null;
+    if (job.assetId) {
+      if (!asset) {
+        return sendError(
+          res,
+          409,
+          'ASSET_FILE_MISSING',
+          'Attached video asset record is missing or deleted. Re-attach a valid asset before exporting.'
+        );
+      }
+      try {
+        const abs = resolveSafeStoragePath(asset.storageRelPath);
+        if (!fs.existsSync(abs)) {
+          return sendError(
+            res,
+            409,
+            'ASSET_FILE_MISSING',
+            `Attached media file "${asset.originalName}" is missing from private storage. Restore from backup or re-upload before exporting.`
+          );
+        }
+        resolvedAssetAbsPath = abs;
+      } catch {
+        return sendError(
+          res,
+          409,
+          'ASSET_FILE_MISSING',
+          'Attached media file failed storage boundary verification and cannot be exported.'
+        );
+      }
+    }
+
     const variant = job.variantId
       ? state.platformVariants.find((v) => v.id === job.variantId && v.workspaceId === wsId) || null
       : state.platformVariants.find(
@@ -2287,16 +2754,9 @@ export function createApiRouter(options: { httpTransport?: HttpTransport } = {})
     archive.append(docs.metadataJson, { name: 'metadata.json' });
     archive.append(docs.checklistTxt, { name: 'README-CHECKLIST.txt' });
 
-    if (asset) {
-      try {
-        const abs = resolveSafeStoragePath(asset.storageRelPath);
-        if (fs.existsSync(abs)) {
-          const safeMediaName = path.basename(asset.originalName).replace(/[^a-zA-Z0-9._-]/g, '_');
-          archive.file(abs, { name: `media/${safeMediaName}` });
-        }
-      } catch {
-        // Path safety failure: omit media rather than escaping boundary
-      }
+    if (asset && resolvedAssetAbsPath) {
+      const safeMediaName = path.basename(asset.originalName).replace(/[^a-zA-Z0-9._-]/g, '_');
+      archive.file(resolvedAssetAbsPath, { name: `media/${safeMediaName}` });
     }
 
     void archive.finalize();

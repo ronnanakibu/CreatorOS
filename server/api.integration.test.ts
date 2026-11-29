@@ -12,6 +12,7 @@ process.env.STORAGE_DIR = tempStorageDir;
 
 import { createApiRouter } from './routes/api';
 import { resetStateCacheForTests } from './store/repository';
+import { createPlayableDemoMp4Fixture } from './store/demoMp4Fixture';
 
 let baseUrl = '';
 let server: ReturnType<express.Express['listen']>;
@@ -175,13 +176,9 @@ test('full manual vertical slice: auth, workspace isolation, project, upload/dow
   assert.equal(goodClaim.status, 201);
 
   // 8. Manual video upload into Private Asset Library & authorized signed download
-  const validMp4Header = Buffer.from([
-    0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70,
-    0x69, 0x73, 0x6f, 0x6d, 0x00, 0x00, 0x02, 0x00,
-    0x69, 0x73, 0x6f, 0x6d, 0x6d, 0x70, 0x34, 0x31,
-  ]);
+  const validMp4Header = createPlayableDemoMp4Fixture();
   const form = new FormData();
-  form.append('file', new Blob([validMp4Header], { type: 'video/mp4' }), 'airplane_windows_master.mp4');
+  form.append('file', new Blob([new Uint8Array(validMp4Header)], { type: 'video/mp4' }), 'airplane_windows_master.mp4');
   form.append('projectId', projectId);
   form.append('assetType', 'MASTER_VIDEO');
   form.append('platformTarget', 'youtube');

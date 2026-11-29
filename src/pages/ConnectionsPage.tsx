@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Copy,
@@ -49,20 +49,20 @@ export function ConnectionsPage() {
     loadIntegrations();
   }, [loadIntegrations]);
 
-  // Listen for OAuth popup completion via cross-origin postMessage
+  const oauthPopupRef = useRef<Window | null>(null);
+
+  // Listen for OAuth popup completion strictly from exact app origin + opened popup window (SEC-09)
   useEffect(() => {
     const onMessage = (event: MessageEvent) => {
-      const origin = event.origin || '';
-      const validOrigin =
-        origin === window.location.origin ||
-        origin.endsWith('.run.app') ||
-        origin.includes('localhost');
-      if (!validOrigin) return;
+      if (event.origin !== window.location.origin) return;
+      if (oauthPopupRef.current && event.source !== oauthPopupRef.current) return;
       if (event.data?.type === 'OAUTH_AUTH_SUCCESS') {
+        oauthPopupRef.current = null;
         setNotice(`Connected ${String(event.data.platform || '').toUpperCase()} account successfully.`);
         setError(null);
         void loadIntegrations();
       } else if (event.data?.type === 'OAUTH_AUTH_ERROR') {
+        oauthPopupRef.current = null;
         setError(event.data.message || 'OAuth authorization could not complete.');
       }
     };
@@ -83,6 +83,7 @@ export function ConnectionsPage() {
       if (!popup) {
         setError('Popup was blocked by your browser. Allow popups for Creator OS to authorize your account.');
       } else {
+        oauthPopupRef.current = popup;
         setNotice(`Opened official ${platform.toUpperCase()} authorization window. Complete consent to connect.`);
       }
     } catch (err) {
@@ -216,6 +217,10 @@ export function ConnectionsPage() {
                           : platform.serverCredentialsConfigured
                             ? 'Server OAuth app configured. Ready for owner OAuth authorization.'
                             : 'Needs developer configuration on the server. Manual Upload remains fully usable.'}
+                        {platform.graphApiVersion ? ` · Meta Graph ${platform.graphApiVersion}` : ''}
+                        {platform.platform === 'tiktok'
+                          ? ` · Direct Post: ${platform.directPostEnabled ? 'ready' : 'locked'} · Inbox Upload: ${platform.inboxUploadEnabled ? 'ready' : 'locked'}`
+                          : ''}
                       </p>
                     </div>
 

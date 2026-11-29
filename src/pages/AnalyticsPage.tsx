@@ -34,6 +34,8 @@ interface AnalyticsSummaryResponse {
   demoFixture: DemoAnalyticsPayload | null;
   normalizedSummary: NormalizedMetricSummary;
   snapshots: AnalyticsSnapshot[];
+  rawBatchCount?: number;
+  normalizedFactCount?: number;
   confirmedPublications: Array<PublishJob & { projectTitle: string }>;
   platforms: PlatformIntegrationSnapshot[];
 }
@@ -244,20 +246,23 @@ export function AnalyticsPage() {
     setError(null);
     setNotice(null);
     try {
-      const res = await apiRequest<{ importedCount: number }>(
-        `/workspaces/${activeWorkspace.id}/analytics/import`,
-        {
-          method: 'POST',
-          body: {
-            format: importFormat,
-            sourceLabel: importSourceLabel.trim() || 'Manual CSV/JSON Import',
-            content: importContent,
-          },
-        }
-      );
+      const res = await apiRequest<{
+        importedCount: number;
+        deduplicatedCount?: number;
+        rowErrors?: Array<{ rowNumber: number; reason: string }>;
+      }>(`/workspaces/${activeWorkspace.id}/analytics/import`, {
+        method: 'POST',
+        body: {
+          format: importFormat,
+          sourceLabel: importSourceLabel.trim() || 'Manual CSV/JSON Import',
+          content: importContent,
+        },
+      });
       setImportOpen(false);
+      const dedupePart = res.deduplicatedCount ? ` (${res.deduplicatedCount} duplicate row(s) skipped)` : '';
+      const errPart = res.rowErrors?.length ? ` · ${res.rowErrors.length} invalid row(s) skipped` : '';
       setNotice(
-        `Imported ${res.importedCount} snapshot(s) with explicit MANUAL_IMPORT provenance.`
+        `Imported ${res.importedCount} snapshot(s) with explicit MANUAL_IMPORT provenance${dedupePart}${errPart}.`
       );
       await loadAnalytics();
     } catch (err) {
@@ -404,7 +409,12 @@ export function AnalyticsPage() {
                 </span>{' '}
                 · Formula: <span className="font-mono">{data.normalizedSummary.formulaLabel}</span>
               </div>
-              <span className="text-[#707C8C]">{data.normalizedSummary.snapshotCount} snapshot(s)</span>
+              <span className="text-[#707C8C]">
+                {data.normalizedSummary.snapshotCount} snapshot(s)
+                {typeof data.rawBatchCount === 'number'
+                  ? ` · ${data.rawBatchCount} raw batch(es) · ${data.normalizedFactCount ?? 0} normalized fact(s)`
+                  : ''}
+              </span>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">

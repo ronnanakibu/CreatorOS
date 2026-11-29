@@ -14,6 +14,7 @@ import type {
   DemoAnalyticsPayload,
   Idea,
   MigrationReport,
+  NormalizedMetricFact,
   NotificationItem,
   OAuthPendingState,
   PersistedSession,
@@ -21,6 +22,7 @@ import type {
   PlatformVariant,
   PublicSocialConnection,
   PublishJob,
+  RawAnalyticsBatch,
   ResearchClaim,
   ResearchSource,
   ScriptVersion,
@@ -30,20 +32,27 @@ import type {
   Workspace,
   WorkspaceInvitation,
   WorkspaceMember,
+  WorkspaceTombstone,
   WorkspaceUsageSnapshot,
 } from '../../shared/domain';
 import { defaultWorkspaceQuotas } from '../auth/rbac';
 import { hashPassword } from '../auth/security';
+import { logStructured } from '../middleware/security';
 import {
   computeScriptBeatsDuration,
   createDefaultScriptBeats,
   createEmptyMetadataFields,
 } from '../services/domainLogic';
 import { recoverInterruptedJobs } from '../services/jobQueue';
-import { ensureStorageDir, resolveSafeStoragePath } from '../services/storage';
+import { ensureStorageDir, getDataDir, resolveSafeStoragePath } from '../services/storage';
+import { createPlayableDemoMp4Fixture } from './demoMp4Fixture';
 import {
   CURRENT_SCHEMA_VERSION,
+  findLatestVerifiedGlobalBackup,
   migrateStateToLatest,
+  quarantineCorruptStoreFile,
+  restoreStoreFromBackup,
+  type CorruptStoreQuarantineReport,
   type QuarantinedRecord,
 } from './migration';
 
@@ -68,13 +77,47 @@ export interface DatabaseState {
   socialConnections: SocialConnectionRecord[];
   oauthPendingStates: OAuthPendingState[];
   backgroundJobs: BackgroundJob[];
+  rawAnalyticsBatches: RawAnalyticsBatch[];
+  normalizedMetrics: NormalizedMetricFact[];
   analyticsSnapshots: AnalyticsSnapshot[];
   comments: CommentRecord[];
   notifications: NotificationItem[];
   invitations: WorkspaceInvitation[];
   aiUsageLogs: AIUsageLog[];
+  workspaceTombstones: WorkspaceTombstone[];
   quarantinedRecords: QuarantinedRecord[];
   migrationReports: MigrationReport[];
+}
+
+export class StoreCorruptionError extends Error {
+  constructor(
+    message: string,
+    public readonly quarantineReport: CorruptStoreQuarantineReport
+  ) {
+    super(message);
+    this.name = 'StoreCorruptionError';
+  }
+}
+
+export class StoreMissingError extends Error {
+  constructor(
+    message: string,
+    public readonly storePath: string
+  ) {
+    super(message);
+    this.name = 'StoreMissingError';
+  }
+}
+
+export class SingleWriterLockError extends Error {
+  constructor(
+    message: string,
+    public readonly lockPath: string,
+    public readonly existingPid: number | null
+  ) {
+    super(message);
+    this.name = 'SingleWriterLockError';
+  }
 }
 
 export const DEMO_WORKSPACE_ID = 'ws_demo_creator_os';
@@ -86,25 +129,173 @@ export function newId(prefix: string): string {
 }
 
 export function getStorePath(): string {
-  const baseDir = path.resolve(process.env.STORAGE_DIR || path.join(process.cwd(), '.data'));
+  const baseDir = getDataDir();
   fs.mkdirSync(baseDir, { recursive: true });
   return path.join(baseDir, 'store.json');
 }
 
-function createMinimalValidMp4Fixture(): Buffer {
-  // Valid minimal ISO Base Media (MP4 ftyp + moov header bytes) for isolated Demo Workspace asset export verification.
-  const ftyp = Buffer.from([
-    0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, // size 24, 'ftyp'
-    0x69, 0x73, 0x6f, 0x6d, // major brand 'isom'
-    0x00, 0x00, 0x02, 0x00, // minor version
-    0x69, 0x73, 0x6f, 0x6d, // compatible brand 'isom'
-    0x6d, 0x70, 0x34, 0x31, // compatible brand 'mp41'
-  ]);
-  const freeBox = Buffer.from([
-    0x00, 0x00, 0x00, 0x10, 0x66, 0x72, 0x65, 0x65,
-    0x44, 0x45, 0x4d, 0x4f, 0x43, 0x4f, 0x53, 0x31,
-  ]);
-  return Buffer.concat([ftyp, freeBox]);
+export function getInitializedMarkerPath(dataDir: string = getDataDir()): string {
+  return path.join(path.resolve(dataDir), '.store.initialized');
+}
+
+export function getProcessLockPath(dataDir: string = getDataDir()): string {
+  return path.join(path.resolve(dataDir), '.creator-os.lock');
+}
+
+const ownedLockPaths = new Set<string>();
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    // EPERM means the process exists under another UID
+    return code === 'EPERM';
+  }
+}
+
+/**
+ * Acquires an exclusive single-writer lockfile inside DATA_DIR so two live processes
+ * cannot silently corrupt store.json on the same mounted volume (P1-02 / v2.4 single-instance).
+ */
+export function acquireDataDirProcessLock(dataDir: string = getDataDir()): {
+  lockPath: string;
+  pid: number;
+} {
+  const resolvedDir = path.resolve(dataDir);
+  fs.mkdirSync(resolvedDir, { recursive: true });
+  const lockPath = getProcessLockPath(resolvedDir);
+  const payload = JSON.stringify(
+    {
+      pid: process.pid,
+      startedAt: new Date().toISOString(),
+      nodeVersion: process.version,
+    },
+    null,
+    2
+  );
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fd = fs.openSync(lockPath, 'wx', 0o600);
+      try {
+        fs.writeSync(fd, payload, 0, 'utf8');
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+      ownedLockPaths.add(lockPath);
+      return { lockPath, pid: process.pid };
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') {
+        throw err;
+      }
+
+      // Inspect existing lockfile
+      let existingPid: number | null = null;
+      try {
+        const raw = fs.readFileSync(lockPath, 'utf8');
+        const parsed = JSON.parse(raw) as { pid?: unknown };
+        if (typeof parsed?.pid === 'number') {
+          existingPid = parsed.pid;
+        }
+      } catch {
+        existingPid = null;
+      }
+
+      if (existingPid === process.pid) {
+        ownedLockPaths.add(lockPath);
+        return { lockPath, pid: process.pid };
+      }
+
+      if (existingPid !== null && isProcessAlive(existingPid)) {
+        throw new SingleWriterLockError(
+          `DATA_DIR "${resolvedDir}" is already locked by running process PID ${existingPid}. Refusing to start a second concurrent writer.`,
+          lockPath,
+          existingPid
+        );
+      }
+
+      // Stale lockfile from a dead process — remove and retry once
+      try {
+        fs.unlinkSync(lockPath);
+      } catch {
+        // ignore race
+      }
+    }
+  }
+
+  throw new SingleWriterLockError(
+    `Failed to acquire exclusive DATA_DIR lock at ${lockPath}.`,
+    lockPath,
+    null
+  );
+}
+
+export function releaseDataDirProcessLock(dataDir: string = getDataDir()): boolean {
+  const lockPath = getProcessLockPath(dataDir);
+  try {
+    if (!fs.existsSync(lockPath)) {
+      ownedLockPaths.delete(lockPath);
+      return false;
+    }
+    const raw = fs.readFileSync(lockPath, 'utf8');
+    const parsed = JSON.parse(raw) as { pid?: unknown };
+    if (parsed?.pid === process.pid || ownedLockPaths.has(lockPath)) {
+      fs.unlinkSync(lockPath);
+      ownedLockPaths.delete(lockPath);
+      return true;
+    }
+  } catch {
+    if (ownedLockPaths.has(lockPath)) {
+      try {
+        fs.unlinkSync(lockPath);
+      } catch {
+        // ignore
+      }
+      ownedLockPaths.delete(lockPath);
+      return true;
+    }
+  }
+  return false;
+}
+
+// In-process async state mutation serializer so concurrent async routes never clobber writes
+let stateMutexChain: Promise<void> = Promise.resolve();
+
+export async function withStateLock<T>(fn: () => Promise<T> | T): Promise<T> {
+  let releaseNext!: () => void;
+  const currentGate = new Promise<void>((resolve) => {
+    releaseNext = resolve;
+  });
+  const previousGate = stateMutexChain;
+  stateMutexChain = previousGate.then(() => currentGate);
+  await previousGate;
+  try {
+    return await fn();
+  } finally {
+    releaseNext();
+  }
+}
+
+// In-flight storage byte reservations so concurrent uploads cannot exceed workspace storage quota (QUOTA-01)
+const inFlightStorageReservations = new Map<string, number>();
+
+export function reserveInFlightStorageBytes(workspaceId: string, bytes: number): void {
+  const current = inFlightStorageReservations.get(workspaceId) || 0;
+  inFlightStorageReservations.set(workspaceId, current + Math.max(0, bytes));
+}
+
+export function releaseInFlightStorageBytes(workspaceId: string, bytes: number): void {
+  const current = inFlightStorageReservations.get(workspaceId) || 0;
+  const next = Math.max(0, current - Math.max(0, bytes));
+  if (next === 0) {
+    inFlightStorageReservations.delete(workspaceId);
+  } else {
+    inFlightStorageReservations.set(workspaceId, next);
+  }
 }
 
 function createInitialState(): DatabaseState {
@@ -253,7 +444,7 @@ function createInitialState(): DatabaseState {
     tone: 'Clear, grounded documentary',
     plannedPublishDate: '2026-11-28T16:00:00.000Z',
     transcriptNotes: 'Manual VO recorded at 154 WPM. Clean pause before the revelation beat at 0:31.',
-    productionNotes: 'Master 9:16 1080x1920 render uploaded to Asset Library. Ready for manual handoff export.',
+    productionNotes: 'Master 9:16 render uploaded to Asset Library. Ready for manual handoff export.',
     version: 3,
     createdAt: now,
     updatedAt: now,
@@ -350,9 +541,8 @@ function createInitialState(): DatabaseState {
     estimatedTotalDurationSec: computedScript.totalSec,
     note: 'Manual editorial pass complete; linked primary TeleGeography reference.',
     createdAt: now,
-    updatedAt: undefined as never,
     createdBy: DEMO_USER_ID,
-  } as ScriptVersion;
+  };
 
   const demoScenes: StoryboardScene[] = [
     {
@@ -414,10 +604,10 @@ function createInitialState(): DatabaseState {
     },
   ];
 
-  // Create real sample MP4 file in private demo storage so preview/download/ZIP export work end-to-end in Demo mode
+  // Genuine playable 9:16 H.264 MP4 fixture for Demo workspace video preview, range streaming, & ZIP export (UX-01)
   const demoAssetId = 'ast_demo_master_mp4';
   const demoRelPath = path.join(DEMO_WORKSPACE_ID, `${demoAssetId}.mp4`);
-  const mp4Bytes = createMinimalValidMp4Fixture();
+  const mp4Bytes = createPlayableDemoMp4Fixture();
   const absDemoPath = resolveSafeStoragePath(demoRelPath);
   ensureStorageDir(path.dirname(absDemoPath));
   fs.writeFileSync(absDemoPath, mp4Bytes);
@@ -435,10 +625,12 @@ function createInitialState(): DatabaseState {
     sizeBytes: mp4Bytes.length,
     checksumSha256: demoChecksum,
     storageRelPath: demoRelPath,
-    width: 1080,
-    height: 1920,
-    durationSec: 54,
-    notes: 'DEMO fixture video file (minimal valid MP4 header for testing private download & ZIP handoff export).',
+    width: 180,
+    height: 320,
+    durationSec: 1,
+    tags: ['demo', 'master-video', '9x16'],
+    processingStatus: 'ORIGINAL_READY',
+    notes: 'DEMO fixture video file (browser-playable 9:16 H.264 MP4 for testing preview, private download, and ZIP handoff export).',
     deletedAt: null,
     createdAt: now,
     createdBy: DEMO_USER_ID,
@@ -603,7 +795,7 @@ function createInitialState(): DatabaseState {
   ];
 
   return {
-    schemaVersion: 1,
+    schemaVersion: CURRENT_SCHEMA_VERSION,
     users: [demoUser],
     workspaces: [demoWorkspace],
     members: [demoMember],
@@ -623,6 +815,8 @@ function createInitialState(): DatabaseState {
     socialConnections: [],
     oauthPendingStates: [],
     backgroundJobs: [],
+    rawAnalyticsBatches: [],
+    normalizedMetrics: [],
     analyticsSnapshots: [],
     comments: getDemoCommentsFixture(),
     notifications: [
@@ -640,6 +834,7 @@ function createInitialState(): DatabaseState {
     ],
     invitations: [],
     aiUsageLogs: [],
+    workspaceTombstones: [],
     quarantinedRecords: [],
     migrationReports: [],
   };
@@ -759,51 +954,189 @@ export function getDemoAnalyticsFixture(): DemoAnalyticsPayload {
   };
 }
 
+function hydrateStateFromDisk(storeFile: string): DatabaseState {
+  const raw = fs.readFileSync(storeFile, 'utf8');
+  const parsed = JSON.parse(raw) as unknown;
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Store JSON root must be a plain object.');
+  }
+  const obj = parsed as Record<string, unknown>;
+  const requiredArrayKeys = [
+    'users',
+    'workspaces',
+    'members',
+    'projects',
+    'assets',
+    'sessions',
+    'publishJobs',
+  ];
+  for (const key of requiredArrayKeys) {
+    if (obj[key] !== undefined && !Array.isArray(obj[key])) {
+      throw new Error(`Store JSON collection "${key}" is corrupted (expected array).`);
+    }
+  }
+
+  const { state: migrated, report } = migrateStateToLatest(obj, { storePath: storeFile });
+
+  // Recover any in-flight background jobs left running with expired/missing leases before a restart
+  const recovery = recoverInterruptedJobs(migrated.backgroundJobs);
+  migrated.backgroundJobs = recovery.jobs;
+
+  // Ensure demo comments fixture exists in Demo workspace
+  const hasDemoComments = migrated.comments.some((c) => c.workspaceId === DEMO_WORKSPACE_ID);
+  let mutated = false;
+  if (!hasDemoComments && migrated.workspaces.some((w) => w.id === DEMO_WORKSPACE_ID)) {
+    migrated.comments.push(...getDemoCommentsFixture());
+    mutated = true;
+  }
+
+  // Upgrade legacy 40-byte unplayable demo MP4 fixture to real playable H.264 MP4 (UX-01)
+  const demoAsset = migrated.assets.find((a) => a.id === 'ast_demo_master_mp4');
+  if (demoAsset) {
+    const abs = resolveSafeStoragePath(demoAsset.storageRelPath);
+    const playableFixture = createPlayableDemoMp4Fixture();
+    const expectedChecksum = crypto.createHash('sha256').update(playableFixture).digest('hex');
+    const needsUpgrade =
+      !fs.existsSync(abs) ||
+      fs.statSync(abs).size < 200 ||
+      demoAsset.sizeBytes < 200;
+
+    if (needsUpgrade) {
+      ensureStorageDir(path.dirname(abs));
+      fs.writeFileSync(abs, playableFixture);
+      demoAsset.sizeBytes = playableFixture.length;
+      demoAsset.checksumSha256 = expectedChecksum;
+      demoAsset.width = 180;
+      demoAsset.height = 320;
+      demoAsset.durationSec = 1;
+      demoAsset.notes =
+        'DEMO fixture video file (browser-playable 9:16 H.264 MP4 for testing preview, private download, and ZIP handoff export).';
+      mutated = true;
+    }
+  }
+
+  cachedState = migrated;
+  // Ensure initialization marker is recorded once a valid store is loaded
+  const markerPath = getInitializedMarkerPath(path.dirname(storeFile));
+  if (!fs.existsSync(markerPath)) {
+    try {
+      fs.writeFileSync(markerPath, new Date().toISOString(), { encoding: 'utf8', mode: 0o600 });
+    } catch {
+      // ignore non-fatal marker write error on read-only probes
+    }
+  }
+  if (report || recovery.recoveredCount > 0 || mutated) {
+    saveState(cachedState);
+  }
+  return cachedState;
+}
+
+function hasPreviousInitializationEvidence(storeFile: string): boolean {
+  const dir = path.dirname(storeFile);
+  if (fs.existsSync(getInitializedMarkerPath(dir))) {
+    return true;
+  }
+  const backupsDir = path.join(dir, 'backups');
+  if (fs.existsSync(backupsDir)) {
+    try {
+      const files = fs.readdirSync(backupsDir);
+      if (files.some((f) => f.endsWith('.json'))) {
+        return true;
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return false;
+}
+
+/**
+ * Loads application state with fail-closed corruption AND missing-store protection (DATA-02 / v2.4).
+ * NEVER overwrites a corrupt or unexpectedly missing store.json with fresh seed data.
+ */
 export function loadState(): DatabaseState {
   if (cachedState) return cachedState;
   const storeFile = getStorePath();
   if (fs.existsSync(storeFile)) {
     try {
-      const raw = fs.readFileSync(storeFile, 'utf8');
-      const parsed = JSON.parse(raw) as Record<string, unknown>;
-      const { state: migrated, report } = migrateStateToLatest(parsed, { storePath: storeFile });
+      return hydrateStateFromDisk(storeFile);
+    } catch (error) {
+      const errorMessage = error instanceof Error ? error.message : 'Unknown store load error';
+      const quarantineReport = quarantineCorruptStoreFile(storeFile, errorMessage);
+      logStructured('error', 'store_corrupt_quarantined', {
+        sourceStorePath: storeFile,
+        quarantinedRawPath: quarantineReport.quarantinedRawPath,
+        reportPath: quarantineReport.reportPath,
+        errorMessage,
+      });
 
-      // Recover any in-flight background jobs left running before a restart
-      const recovery = recoverInterruptedJobs(migrated.backgroundJobs);
-      migrated.backgroundJobs = recovery.jobs;
-
-      // Ensure demo comments fixture exists in Demo workspace after v1 -> v2 upgrade
-      const hasDemoComments = migrated.comments.some((c) => c.workspaceId === DEMO_WORKSPACE_ID);
-      let seededDemo = false;
-      if (!hasDemoComments && migrated.workspaces.some((w) => w.id === DEMO_WORKSPACE_ID)) {
-        migrated.comments.push(...getDemoCommentsFixture());
-        seededDemo = true;
-      }
-
-      // Ensure demo asset file exists on disk if deleted or restored
-      const demoAsset = migrated.assets.find((a) => a.id === 'ast_demo_master_mp4');
-      if (demoAsset) {
-        const abs = resolveSafeStoragePath(demoAsset.storageRelPath);
-        if (!fs.existsSync(abs)) {
-          ensureStorageDir(path.dirname(abs));
-          fs.writeFileSync(abs, createMinimalValidMp4Fixture());
+      // Only recover automatically from a verified backup when explicitly configured
+      if (process.env.AUTO_RECOVER_FROM_VERIFIED_BACKUP === 'true') {
+        const latestBackup = findLatestVerifiedGlobalBackup(storeFile);
+        if (latestBackup) {
+          logStructured('warn', 'store_auto_recovering_from_verified_backup', {
+            backupFilename: latestBackup,
+          });
+          restoreStoreFromBackup(storeFile, latestBackup);
+          cachedState = null;
+          return hydrateStateFromDisk(storeFile);
         }
       }
 
-      cachedState = migrated;
-      if (report || recovery.recoveredCount > 0 || seededDemo) {
-        saveState(cachedState);
-      }
-      return cachedState;
-    } catch {
-      // Fall through to clean re-initialization only if store file is unreadable JSON
+      throw new StoreCorruptionError(
+        `Store file at ${storeFile} is corrupt and was quarantined to ${quarantineReport.quarantinedRawPath}. Refusing to re-seed over corrupt data.`,
+        quarantineReport
+      );
     }
   }
+
+  // Distinguish genuine first boot from unexpectedly missing store.json after initialization
+  if (hasPreviousInitializationEvidence(storeFile)) {
+    if (process.env.AUTO_RECOVER_FROM_VERIFIED_BACKUP === 'true') {
+      const latestBackup = findLatestVerifiedGlobalBackup(storeFile);
+      if (latestBackup) {
+        logStructured('warn', 'store_missing_auto_recovering_from_verified_backup', {
+          backupFilename: latestBackup,
+        });
+        restoreStoreFromBackup(storeFile, latestBackup);
+        cachedState = null;
+        return hydrateStateFromDisk(storeFile);
+      }
+    }
+    logStructured('error', 'store_missing_after_initialization', {
+      storePath: storeFile,
+    });
+    throw new StoreMissingError(
+      `Store file "${storeFile}" is missing even though this DATA_DIR was previously initialized. Refusing to silently create a blank store; restore from a verified backup.`,
+      storeFile
+    );
+  }
+
   const initial = createInitialState();
   initial.schemaVersion = CURRENT_SCHEMA_VERSION;
   cachedState = initial;
   saveState(cachedState);
   return cachedState;
+}
+
+/**
+ * Operator-only atomic global restore that invalidates and reloads repository cache (DATA-01).
+ * NEVER expose this on tenant-scoped workspace routes.
+ */
+export function restoreGlobalStoreFromBackupAtomically(backupFilename: string): {
+  restored: boolean;
+  preRestoreBackupPath: string | null;
+  counts: Record<string, number>;
+  state: DatabaseState;
+} {
+  const storeFile = getStorePath();
+  const result = restoreStoreFromBackup(storeFile, backupFilename);
+  cachedState = null;
+  const reloaded = loadState();
+  return {
+    ...result,
+    state: reloaded,
+  };
 }
 
 export function appendNotification(
@@ -824,20 +1157,46 @@ export function appendNotification(
 }
 
 export function computeWorkspaceUsage(state: DatabaseState, workspaceId: string): WorkspaceUsageSnapshot {
-  const monthPrefix = new Date().toISOString().slice(0, 7);
-  const seatsUsed = state.members.filter((m) => m.workspaceId === workspaceId).length;
-  const storageBytesUsed = state.assets
+  const nowIso = new Date().toISOString();
+  const monthPrefix = nowIso.slice(0, 7);
+
+  const memberCount = state.members.filter((m) => m.workspaceId === workspaceId).length;
+  const pendingInvitesCount = state.invitations.filter(
+    (inv) => inv.workspaceId === workspaceId && inv.status === 'PENDING' && inv.expiresAt > nowIso
+  ).length;
+  const seatsUsed = memberCount + pendingInvitesCount;
+
+  const committedStorageBytes = state.assets
     .filter((a) => a.workspaceId === workspaceId && !a.deletedAt)
     .reduce((sum, a) => sum + a.sizeBytes, 0);
+  const reservedBytes = inFlightStorageReservations.get(workspaceId) || 0;
+  const storageBytesUsed = committedStorageBytes + reservedBytes;
+
   const connectedAccountsUsed = state.socialConnections.filter(
     (c) => c.workspaceId === workspaceId && c.status === 'CONNECTED'
   ).length;
-  const monthlyPublishesUsed = state.publishJobs.filter(
-    (j) => j.workspaceId === workspaceId && j.createdAt.startsWith(monthPrefix)
-  ).length;
+
+  // Monthly publishes: non-cancelled publish jobs created this month, deduplicated by idempotencyKey
+  const seenPublishKeys = new Set<string>();
+  let monthlyPublishesUsed = 0;
+  for (const job of state.publishJobs) {
+    if (
+      job.workspaceId === workspaceId &&
+      job.createdAt.startsWith(monthPrefix) &&
+      job.status !== 'CANCELLED'
+    ) {
+      const dedupeKey = job.idempotencyKey ? `idem:${job.idempotencyKey}` : `id:${job.id}`;
+      if (!seenPublishKeys.has(dedupeKey)) {
+        seenPublishKeys.add(dedupeKey);
+        monthlyPublishesUsed += 1;
+      }
+    }
+  }
+
   const monthlyAiRequestsUsed = state.aiUsageLogs.filter(
-    (l) => l.workspaceId === workspaceId && l.createdAt.startsWith(monthPrefix)
+    (l) => l.workspaceId === workspaceId && l.createdAt.startsWith(monthPrefix) && l.status !== 'BLOCKED'
   ).length;
+
   return {
     seatsUsed,
     storageBytesUsed,
@@ -867,16 +1226,49 @@ export function toPublicSocialConnection(conn: SocialConnectionRecord): PublicSo
   };
 }
 
+/**
+ * Atomically persists DatabaseState via temp file -> write -> fsync -> rename (v2.4 durability).
+ * Cleans up temp file on error so a failed write leaves the previous valid store.json intact.
+ */
 export function saveState(state: DatabaseState): void {
-  cachedState = state;
   const storeFile = getStorePath();
-  const tmpFile = `${storeFile}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-  fs.writeFileSync(tmpFile, JSON.stringify(state, null, 2), 'utf8');
-  fs.renameSync(tmpFile, storeFile);
+  const tmpFile = `${storeFile}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+  const serialized = JSON.stringify(state, null, 2);
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(tmpFile, 'wx', 0o600);
+    fs.writeSync(fd, serialized, 0, 'utf8');
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = null;
+    fs.renameSync(tmpFile, storeFile);
+    cachedState = state;
+    const markerPath = getInitializedMarkerPath(path.dirname(storeFile));
+    if (!fs.existsSync(markerPath)) {
+      fs.writeFileSync(markerPath, new Date().toISOString(), { encoding: 'utf8', mode: 0o600 });
+    }
+  } catch (error) {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+    try {
+      if (fs.existsSync(tmpFile)) {
+        fs.unlinkSync(tmpFile);
+      }
+    } catch {
+      // ignore cleanup error
+    }
+    throw error;
+  }
 }
 
 export function resetStateCacheForTests(): void {
   cachedState = null;
+  inFlightStorageReservations.clear();
 }
 
 export function appendAuditEvent(

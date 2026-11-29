@@ -1,13 +1,23 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { ArrowRight, CheckCircle2, Lock, ShieldCheck } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { ApiError } from '../lib/api';
 
+interface AuthConfig {
+  registrationEnabled: boolean;
+  demoEnabled: boolean;
+  deploymentMode?: string;
+}
+
 export function LoginPage() {
   const { login, register, enterDemo } = useAuth();
   const navigate = useNavigate();
 
+  const [authConfig, setAuthConfig] = useState<AuthConfig>({
+    registrationEnabled: true,
+    demoEnabled: true,
+  });
   const [mode, setMode] = useState<'login' | 'register'>('register');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -17,12 +27,37 @@ export function LoginPage() {
   const [demoBusy, setDemoBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  useEffect(() => {
+    let active = true;
+    fetch('/api/v1/auth/config', { credentials: 'same-origin' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: AuthConfig | null) => {
+        if (!active || !data) return;
+        const regEnabled = Boolean(data.registrationEnabled);
+        const demoEnabled = Boolean(data.demoEnabled);
+        setAuthConfig({
+          registrationEnabled: regEnabled,
+          demoEnabled,
+          deploymentMode: data.deploymentMode,
+        });
+        if (!regEnabled) {
+          setMode('login');
+        }
+      })
+      .catch(() => {
+        // Keep safe defaults if config probe fails during dev startup
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
     setBusy(true);
     try {
-      if (mode === 'register') {
+      if (mode === 'register' && authConfig.registrationEnabled) {
         const ws = await register({
           email: email.trim(),
           password,
@@ -90,7 +125,7 @@ export function LoginPage() {
               <ShieldCheck className="w-4 h-4 text-[#A0AAB7] mt-0.5 shrink-0" />
               <p className="text-sm text-[#A0AAB7]">
                 <span className="text-[#F3F5F7] font-medium">Strict workspace isolation:</span>{' '}
-                Server-verified accounts, private signed media URLs, and a completely separated DEMO sandbox.
+                Server-verified accounts, private signed media URLs, and durable local persistence.
               </p>
             </div>
           </div>
@@ -106,48 +141,57 @@ export function LoginPage() {
         <div className="w-full max-w-md space-y-6">
           <div className="flex items-center justify-between gap-4">
             <h2 className="font-display text-2xl font-semibold text-[#F3F5F7]">
-              {mode === 'register' ? 'Create Live Workspace' : 'Sign in to Live Workspace'}
+              {mode === 'register' && authConfig.registrationEnabled
+                ? 'Create Live Workspace'
+                : 'Sign in to Live Workspace'}
             </h2>
           </div>
 
-          <div
-            role="tablist"
-            aria-label="Authentication mode"
-            className="grid grid-cols-2 p-1 rounded-lg bg-[#151A22] border border-[#2A3340]"
-          >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={mode === 'register'}
-              onClick={() => {
-                setMode('register');
-                setError(null);
-              }}
-              className={`py-2 text-xs font-medium rounded-md transition-colors ${
-                mode === 'register'
-                  ? 'bg-[#1B222D] text-[#F3F5F7]'
-                  : 'text-[#A0AAB7] hover:text-[#F3F5F7]'
-              }`}
+          {authConfig.registrationEnabled ? (
+            <div
+              role="tablist"
+              aria-label="Authentication mode"
+              className="grid grid-cols-2 p-1 rounded-lg bg-[#151A22] border border-[#2A3340]"
             >
-              Create Account
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={mode === 'login'}
-              onClick={() => {
-                setMode('login');
-                setError(null);
-              }}
-              className={`py-2 text-xs font-medium rounded-md transition-colors ${
-                mode === 'login'
-                  ? 'bg-[#1B222D] text-[#F3F5F7]'
-                  : 'text-[#A0AAB7] hover:text-[#F3F5F7]'
-              }`}
-            >
-              Sign In
-            </button>
-          </div>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mode === 'register'}
+                onClick={() => {
+                  setMode('register');
+                  setError(null);
+                }}
+                className={`py-2 text-xs font-medium rounded-md transition-colors ${
+                  mode === 'register'
+                    ? 'bg-[#1B222D] text-[#F3F5F7]'
+                    : 'text-[#A0AAB7] hover:text-[#F3F5F7]'
+                }`}
+              >
+                Create Account
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mode === 'login'}
+                onClick={() => {
+                  setMode('login');
+                  setError(null);
+                }}
+                className={`py-2 text-xs font-medium rounded-md transition-colors ${
+                  mode === 'login'
+                    ? 'bg-[#1B222D] text-[#F3F5F7]'
+                    : 'text-[#A0AAB7] hover:text-[#F3F5F7]'
+                }`}
+              >
+                Sign In
+              </button>
+            </div>
+          ) : (
+            <div className="p-3 rounded-lg bg-[#151A22] border border-[#2A3340] text-xs text-[#A0AAB7] leading-relaxed">
+              Private single-owner instance. Public registration is disabled; sign in with your
+              owner credentials provisioned via the server CLI.
+            </div>
+          )}
 
           {error && (
             <div
@@ -159,7 +203,7 @@ export function LoginPage() {
           )}
 
           <form onSubmit={handleSubmit} className="space-y-4">
-            {mode === 'register' && (
+            {mode === 'register' && authConfig.registrationEnabled && (
               <>
                 <div>
                   <label htmlFor="displayName" className="block text-xs font-medium text-[#A0AAB7] mb-1.5">
@@ -215,11 +259,19 @@ export function LoginPage() {
                 id="password"
                 type="password"
                 required
-                minLength={mode === 'register' ? 8 : 1}
-                autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
+                minLength={mode === 'register' && authConfig.registrationEnabled ? 8 : 1}
+                autoComplete={
+                  mode === 'register' && authConfig.registrationEnabled
+                    ? 'new-password'
+                    : 'current-password'
+                }
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                placeholder={mode === 'register' ? 'Minimum 8 characters' : 'Enter password'}
+                placeholder={
+                  mode === 'register' && authConfig.registrationEnabled
+                    ? 'Minimum 8 characters'
+                    : 'Enter password'
+                }
                 className="w-full px-3.5 py-2.5 rounded-lg bg-[#151A22] border border-[#2A3340] text-sm text-[#F3F5F7] placeholder:text-[#707C8C]"
               />
             </div>
@@ -232,7 +284,7 @@ export function LoginPage() {
               <span>
                 {busy
                   ? 'Authenticating...'
-                  : mode === 'register'
+                  : mode === 'register' && authConfig.registrationEnabled
                     ? 'Create Live Owner Workspace'
                     : 'Sign In to Workspace'}
               </span>
@@ -240,22 +292,24 @@ export function LoginPage() {
             </button>
           </form>
 
-          <div className="pt-6 border-t border-[#2A3340] space-y-3">
-            <div className="flex items-center justify-between text-xs text-[#A0AAB7]">
-              <span>Want to inspect a populated sample workspace first?</span>
+          {authConfig.demoEnabled && (
+            <div className="pt-6 border-t border-[#2A3340] space-y-3">
+              <div className="flex items-center justify-between text-xs text-[#A0AAB7]">
+                <span>Want to inspect a populated sample workspace first?</span>
+              </div>
+              <button
+                type="button"
+                onClick={handleEnterDemo}
+                disabled={demoBusy}
+                className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg text-sm font-medium bg-[#151A22] border border-[#2A3340] text-[#F3F5F7] hover:bg-[#1B222D] disabled:opacity-60 transition-colors"
+              >
+                <span>{demoBusy ? 'Loading Demo Workspace...' : 'Open Isolated Demo Workspace (DEMO)'}</span>
+              </button>
+              <p className="text-xs text-[#707C8C] leading-relaxed">
+                Demo mode runs inside a strictly separated workspace with clearly labeled DEMO records and sample MP4 assets.
+              </p>
             </div>
-            <button
-              type="button"
-              onClick={handleEnterDemo}
-              disabled={demoBusy}
-              className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg text-sm font-medium bg-[#151A22] border border-[#2A3340] text-[#F3F5F7] hover:bg-[#1B222D] disabled:opacity-60 transition-colors"
-            >
-              <span>{demoBusy ? 'Loading Demo Workspace...' : 'Open Isolated Demo Workspace (DEMO)'}</span>
-            </button>
-            <p className="text-xs text-[#707C8C] leading-relaxed">
-              Demo mode runs inside a strictly separated workspace with clearly labeled DEMO records and sample MP4 assets.
-            </p>
-          </div>
+          )}
         </div>
       </div>
     </div>

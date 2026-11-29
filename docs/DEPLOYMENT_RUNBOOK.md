@@ -1,64 +1,73 @@
-# Creator OS — Deployment & Operations Runbook (v2.2)
+# Creator OS — Deployment & Operations Runbook (v2.3)
 
 ## 1. Runtime Topology
-Creator OS runs as a single Node.js (`tsx server.ts`) HTTP service serving both:
-- The versioned REST API (`/api/v1/*`, `/health`, `/api/v1/ready`, `/auth/callback/:platform`)
-- The compiled React SPA (`dist/` in production; Vite dev middleware in development)
+Creator OS runs as a containerized Node/Bun TypeScript HTTP service (`server.ts`) serving:
+- Versioned REST API (`/api/v1/*`), health probes (`/health`, `/ready`), internal worker endpoints (`/api/v1/internal/worker/execute`, `/api/v1/internal/worker/tick`), and OAuth callbacks (`/auth/callback/:platform`)
+- Compiled React SPA (`dist/` in production; Vite dev middleware in development) via Express 4 safe regex fallback (`SPA_FALLBACK_REGEX`)
 
 ## 2. Environment Variables (`.env.example`)
-Set the following environment variables as **server-side secrets** (for example via Google Secret Manager on Cloud Run). Never expose them with a `VITE_` prefix.
+Configure all secrets via Google Secret Manager or platform secret injection. Never prefix server secrets with `VITE_`. In production (`NODE_ENV=production`), `validateProductionConfig()` fails closed on startup if required security settings are missing or weak.
 
-### Core Security & Runtime (Required for Production)
+### Core Security & Runtime (Required in Production)
 | Variable | Purpose |
-| --- | --- |
-| `NODE_ENV` | Set to `production` in deployed environments (`Secure` cookies enabled, static `dist/` served). |
-| `PORT` | HTTP listen port (default `3000`; Cloud Run injects `PORT`). |
-| `APP_URL` | Exact external HTTPS base URL (e.g. `https://ais-pre-5f3dp7l43cxmfdjsls344t-538465159956.asia-southeast1.run.app`). Used to derive OAuth callback URIs. |
-| `SESSION_SECRET` | High-entropy 32+ byte secret for HMAC signing of media URLs and session protections. |
-| `TOKEN_ENCRYPTION_KEY` | 32-byte key (base64 or 64-char hex) for AES-256-GCM encryption of OAuth tokens at rest. |
-| `DATA_DIR` | Optional persistent volume mount path for `.data/` (`store.json`, `uploads/`, `backups/`). |
+| :--- | :--- |
+| `NODE_ENV` | Set to `production` (`Secure` cookies, strict production config checks, static `dist/` serving). |
+| `PORT` | HTTP listen port (`8080` in `Dockerfile` / Cloud Run; `3000` in local dev). |
+| `APP_URL` | Exact external HTTPS base URL (`https://ais-pre-5f3dp7l43cxmfdjsls344t-538465159956.asia-southeast1.run.app` or custom domain). |
+| `ALLOWED_ORIGINS` | Comma-separated exact CORS origin allowlist (no wildcard `*` in production). |
+| `SESSION_SECRET` | High-entropy 32+ byte secret for HMAC signing of signed asset URLs and session protections. |
+| `TOKEN_ENCRYPTION_KEYS` | Versioned JSON keyring for AES-256-GCM OAuth token encryption, e.g. `{"1":"<32-byte-secret>","2":"<new-32-byte-secret>"}`. |
+| `TOKEN_ENCRYPTION_ACTIVE_KEY_VERSION` | Active numeric key version (e.g. `2`). Older tokens decrypt seamlessly and can be rotated via `reencryptSecretToken`. |
+| `DATA_DIR` | Canonical local data directory (default `.data`; `STORAGE_DIR` is deprecated with warning). |
+
+### Production Persistence, Storage & Async Dispatch (Recommended for Multi-Instance Cloud Run)
+| Variable | Purpose |
+| :--- | :--- |
+| `PERSISTENCE_DRIVER` | `json` (local single-instance default) or `postgres` (Cloud SQL PostgreSQL). |
+| `DATABASE_URL` | PostgreSQL connection string (required when `PERSISTENCE_DRIVER=postgres`). |
+| `OBJECT_STORAGE_DRIVER` | `local` (default) or `gcs` (private Google Cloud Storage bucket). |
+| `GCS_BUCKET` | Private GCS bucket name for media uploads and V4 signed download URLs. |
+| `TASK_DISPATCH_MODE` | `local` (in-process async worker) or `cloud_tasks` (Google Cloud Tasks). |
+| `CLOUD_TASKS_QUEUE` / `CLOUD_TASKS_LOCATION` / `GCP_PROJECT_ID` | Cloud Tasks dispatch target for `/api/v1/internal/worker/execute`. |
+| `INTERNAL_WORKER_SECRET` | Shared secret or Cloud Tasks OIDC audience protecting `/api/v1/internal/worker/*`. |
 
 ### Official Social Platform OAuth (Optional — Unlock Official API Mode)
 | Platform | Variables |
-| --- | --- |
+| :--- | :--- |
 | YouTube Shorts | `YOUTUBE_CLIENT_ID`, `YOUTUBE_CLIENT_SECRET` |
-| Instagram Reels (Professional) | `META_APP_ID`, `META_APP_SECRET` |
-| TikTok | `TIKTOK_CLIENT_KEY`, `TIKTOK_CLIENT_SECRET`, `TIKTOK_APP_AUDITED` (`false` until TikTok audit approval) |
+| Instagram Reels (Professional) | `META_APP_ID`, `META_APP_SECRET`, `META_GRAPH_API_VERSION` (default `v22.0`) |
+| TikTok | `TIKTOK_CLIENT_KEY`, `TIKTOK_CLIENT_SECRET`, `TIKTOK_APP_AUDITED` (`false` until TikTok audit passes) |
 
-### Optional AI Provider Boundary (Disabled by Default)
-| Variable | Purpose |
-| --- | --- |
-| `AI_PROVIDER_TYPE` | `none` (default) or future configured provider identifier. |
-| `AI_PROVIDER_API_KEY` | Server-side provider key. Leaving empty keeps AI mode strictly `NOT_CONFIGURED`. |
-| `AI_PROVIDER_MODEL` | Explicit model identifier when configured. |
+### Registered OAuth Callback URLs
+- Development (`ais-dev`):
+  - `https://ais-dev-5f3dp7l43cxmfdjsls344t-538465159956.asia-southeast1.run.app/auth/callback/youtube`
+  - `https://ais-dev-5f3dp7l43cxmfdjsls344t-538465159956.asia-southeast1.run.app/auth/callback/instagram`
+  - `https://ais-dev-5f3dp7l43cxmfdjsls344t-538465159956.asia-southeast1.run.app/auth/callback/tiktok`
+- Shared/Preview (`ais-pre`):
+  - `https://ais-pre-5f3dp7l43cxmfdjsls344t-538465159956.asia-southeast1.run.app/auth/callback/youtube`
+  - `https://ais-pre-5f3dp7l43cxmfdjsls344t-538465159956.asia-southeast1.run.app/auth/callback/instagram`
+  - `https://ais-pre-5f3dp7l43cxmfdjsls344t-538465159956.asia-southeast1.run.app/auth/callback/tiktok`
 
-## 3. Cloud Run Container Build & Deploy
-A production `Dockerfile` is included at the repository root:
+## 3. Container Build & Cloud Run Deployment
+The root `Dockerfile` uses non-root `oven/bun:1-slim` (`appuser`), frozen lockfile installation (`bun install --frozen-lockfile`), exposes `PORT=8080`, copies `migrations/`, and defines a `HEALTHCHECK` against `/health`.
+
 ```bash
-# Build container image
-docker build -t creator-os:v2.2 .
-
-# Run locally to verify production image
-docker run --rm -p 3000:3000 \
+docker build -t creator-os:v2.3 .
+docker run --rm -p 8080:8080 \
   -e NODE_ENV=production \
+  -e PORT=8080 \
   -e APP_URL="https://your-service-url" \
+  -e ALLOWED_ORIGINS="https://your-service-url" \
   -e SESSION_SECRET="$(openssl rand -hex 32)" \
-  -e TOKEN_ENCRYPTION_KEY="$(openssl rand -hex 32)" \
-  creator-os:v2.2
+  -e TOKEN_ENCRYPTION_KEYS='{"1":"'"$(openssl rand -hex 32)"'"}' \
+  -e TOKEN_ENCRYPTION_ACTIVE_KEY_VERSION=1 \
+  creator-os:v2.3
 ```
 
-For Google Cloud Run deployment:
-1. Build and push the image to Artifact Registry (`gcloud builds submit --tag REGION-docker.pkg.dev/PROJECT/REPO/creator-os:v2.2`).
-2. Mount a persistent Cloud Storage FUSE volume or Filestore volume at `/app/.data` (or configure `DATA_DIR`) if using file-backed persistence across scale-to-zero restarts.
-3. Inject `SESSION_SECRET`, `TOKEN_ENCRYPTION_KEY`, and any OAuth secrets via Secret Manager (`--set-secrets`).
-4. Configure startup/liveness probes against `/health` and `/api/v1/ready`.
-
-## 4. Health & Readiness Checks
-- `GET /health`: Returns `200 OK` with process uptime and service status.
-- `GET /api/v1/ready`: Verifies storage readability, schema version (`2`), active job queue runner state, and returns `{ ready: true, schemaVersion: 2, ... }`.
-
-## 5. Backups, Restore & Incident Recovery
-- **Automated Pre-Migration Snapshot**: Whenever a v1→v2 schema migration executes, a full backup is written to `.data/backups/`.
-- **On-Demand Workspace Backup**: Workspace `OWNER` can download a JSON workspace backup snapshot from **Settings → Workspace, Sessions & Backups** (`GET /api/v1/workspaces/:workspaceId/backup`) or trigger a server-side snapshot (`POST /api/v1/workspaces/:workspaceId/backup`).
-- **Restore**: `POST /api/v1/workspaces/:workspaceId/restore` validates snapshot integrity and restores workspace records without leaking cross-workspace data.
-- **Dead-Letter Jobs**: Failed background jobs transition to `DEAD_LETTER` after exponential backoff retries and can be inspected and manually retried from the Publishing & Jobs queue.
+## 4. Health, Readiness, Backups & Incident Recovery
+- `GET /health`: Lightweight liveness probe (`200 OK`).
+- `GET /ready`: Readiness probe verifying store/DB availability, schema version (`3`), and active persistence/storage drivers.
+- **Corrupt Store Quarantine (`DATA-02`)**: Corrupt `store.json` fails closed (`StoreCorruptionError`) and writes both a raw quarantine copy and a `.report.json` under `$DATA_DIR/quarantine/`.
+- **Tenant-Scoped Backups (`DATA-01`)**: `OWNER` can create, list, download, and restore single-workspace backups under **Settings → Workspace, Sessions & Backups** without impacting other tenants.
+- **PostgreSQL Migration (`DATA-03`)**: Apply `migrations/0001_initial_schema.sql` and run `server/persistence/jsonToPostgresMigration.ts` (dry-run supported) when migrating from local JSON to Cloud SQL.
+- **Dead-Letter Queue (`JOB-01`)**: Failed background jobs can be inspected, cancelled (`POST /jobs/:jobId/cancel`), or replayed from `DEAD_LETTER` (`POST /jobs/:jobId/replay`).

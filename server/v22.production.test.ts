@@ -28,12 +28,14 @@ import {
   transitionJobFailure,
 } from './services/jobQueue';
 import type { HttpResponseLike, HttpTransport } from './services/socialAdapters';
+import { drainDueBackgroundJobs } from './services/workerEngine';
 import {
   createStoreBackup,
   migrateStateToLatest,
   restoreStoreFromBackup,
 } from './store/migration';
 import { getStorePath, loadState, resetStateCacheForTests } from './store/repository';
+import { createPlayableDemoMp4Fixture } from './store/demoMp4Fixture';
 
 // ============================================================================
 // 1. UNIT TESTS: CRYPTO, RBAC, MIGRATION, JOBS, ANALYTICS & INTELLIGENCE
@@ -108,19 +110,19 @@ test('Idempotent v1 -> v2 schema migration, quarantine, backup and restore', () 
 
     const firstPass = migrateStateToLatest(v1State, { storePath: fakeStorePath });
     assert.ok(firstPass.report);
-    assert.equal(firstPass.state.schemaVersion, 2);
+    assert.equal(firstPass.state.schemaVersion, 3);
     assert.equal(firstPass.state.members[0].role, 'EDITOR');
     assert.equal(firstPass.state.workspaces.length, 1);
     assert.equal(firstPass.state.quarantinedRecords.length, 1);
     assert.ok(firstPass.report?.backupPath && fs.existsSync(firstPass.report.backupPath));
 
-    // Re-running migration on v2 state is strictly idempotent
+    // Re-running migration on latest state is strictly idempotent
     const secondPass = migrateStateToLatest(
       firstPass.state as unknown as Record<string, unknown>,
       { storePath: fakeStorePath }
     );
     assert.equal(secondPass.report, null);
-    assert.equal(secondPass.state.schemaVersion, 2);
+    assert.equal(secondPass.state.schemaVersion, 3);
 
     // Backup & restore drill
     fs.writeFileSync(fakeStorePath, JSON.stringify(firstPass.state, null, 2));
@@ -378,18 +380,25 @@ test.after(async () => {
   fs.rmSync(tempStorageDir, { recursive: true, force: true });
 });
 
+function extractCookiePair(setCookieHeader: string, cookieName: string): string {
+  const regex = new RegExp(`${cookieName}=([^;]+)`);
+  const match = setCookieHeader.match(regex);
+  return match ? `${cookieName}=${match[1]}` : '';
+}
+
 async function cookieRequest(
   endpoint: string,
   options: {
     method?: string;
     cookie?: string;
+    csrfToken?: string;
     body?: unknown;
-    includeCsrfHeader?: boolean;
+    extraHeaders?: Record<string, string>;
   } = {}
 ) {
-  const headers: Record<string, string> = {};
+  const headers: Record<string, string> = { ...options.extraHeaders };
   if (options.cookie) headers.Cookie = options.cookie;
-  if (options.includeCsrfHeader !== false) headers['X-Requested-With'] = 'CreatorOS-Web';
+  if (options.csrfToken) headers['X-CSRF-Token'] = options.csrfToken;
   if (options.body !== undefined) headers['Content-Type'] = 'application/json';
   const res = await fetch(`${baseUrl}${endpoint}`, {
     method: options.method || 'GET',
@@ -401,8 +410,8 @@ async function cookieRequest(
   return { status: res.status, json, setCookie };
 }
 
-test('End-to-end v2.2 production flows: durable cookie session across restart, CSRF, 5-role RBAC, encrypted OAuth, official publishing & isolation', async () => {
-  // 1. Register Owner -> receives HttpOnly session cookie
+test('End-to-end v2.2/v2.3 production flows: durable cookie session across restart, CSRF, 5-role RBAC, encrypted OAuth, official publishing & isolation', async () => {
+  // 1. Register Owner -> receives HttpOnly session cookie + CSRF token
   const regOwner = await cookieRequest('/auth/register', {
     method: 'POST',
     body: {
@@ -415,7 +424,9 @@ test('End-to-end v2.2 production flows: durable cookie session across restart, C
   assert.equal(regOwner.status, 201);
   assert.ok(regOwner.setCookie.includes('creator_os_session='));
   assert.ok(regOwner.setCookie.includes('HttpOnly'));
-  const ownerCookie = regOwner.setCookie.split(';')[0];
+  const ownerCookie = extractCookiePair(regOwner.setCookie, 'creator_os_session');
+  const ownerCsrf = regOwner.json.csrfToken as string;
+  assert.ok(ownerCsrf && ownerCsrf.length >= 32);
   const wsId = regOwner.json.workspaces[0].id as string;
 
   // 2. Simulate full server restart by clearing in-memory cache -> cookie session MUST survive!
@@ -424,17 +435,17 @@ test('End-to-end v2.2 production flows: durable cookie session across restart, C
   assert.equal(meAfterRestart.status, 200);
   assert.equal(meAfterRestart.json.user.email, 'v22owner@studio.dev');
 
-  // 3. CSRF protection rejects cookie mutation without X-Requested-With or same-origin header
+  // 3. CSRF protection rejects cookie mutation without valid X-CSRF-Token (even with X-Requested-With)
   const csrfBlocked = await cookieRequest(`/workspaces/${wsId}/ideas`, {
     method: 'POST',
     cookie: ownerCookie,
-    includeCsrfHeader: false,
+    extraHeaders: { 'X-Requested-With': 'CreatorOS-Web' },
     body: { title: 'CSRF Attempt' },
   });
   assert.equal(csrfBlocked.status, 403);
   assert.equal(csrfBlocked.json.error.code, 'CSRF_VERIFICATION_FAILED');
 
-  // 4. Register second user & invite them as VIEWER -> verify VIEWER cannot mutate workspace
+  // 4. Register second user & invite them as VIEWER -> recipient explicitly accepts token -> verify VIEWER cannot mutate workspace
   const regViewer = await cookieRequest('/auth/register', {
     method: 'POST',
     body: {
@@ -444,19 +455,32 @@ test('End-to-end v2.2 production flows: durable cookie session across restart, C
       workspaceName: 'Viewer Personal',
     },
   });
-  const viewerCookie = regViewer.setCookie.split(';')[0];
+  const viewerCookie = extractCookiePair(regViewer.setCookie, 'creator_os_session');
+  const viewerCsrf = regViewer.json.csrfToken as string;
 
   const inv = await cookieRequest(`/workspaces/${wsId}/invitations`, {
     method: 'POST',
     cookie: ownerCookie,
+    csrfToken: ownerCsrf,
     body: { email: 'viewer@studio.dev', role: 'VIEWER' },
   });
   assert.equal(inv.status, 201);
-  assert.equal(inv.json.invitation.status, 'ACCEPTED');
+  assert.equal(inv.json.invitation.status, 'PENDING');
+  assert.ok(inv.json.inviteToken);
+
+  const acceptInv = await cookieRequest('/invitations/accept', {
+    method: 'POST',
+    cookie: viewerCookie,
+    csrfToken: viewerCsrf,
+    body: { token: inv.json.inviteToken },
+  });
+  assert.equal(acceptInv.status, 200);
+  assert.equal(acceptInv.json.membership.role, 'VIEWER');
 
   const viewerBlocked = await cookieRequest(`/workspaces/${wsId}/projects`, {
     method: 'POST',
     cookie: viewerCookie,
+    csrfToken: viewerCsrf,
     body: { title: 'Viewer Cannot Create' },
   });
   assert.equal(viewerBlocked.status, 403);
@@ -466,27 +490,25 @@ test('End-to-end v2.2 production flows: durable cookie session across restart, C
   const projRes = await cookieRequest(`/workspaces/${wsId}/projects`, {
     method: 'POST',
     cookie: ownerCookie,
+    csrfToken: ownerCsrf,
     body: { title: 'Why Submarines Implode', category: 'Physics' },
   });
   assert.equal(projRes.status, 201);
   const projectId = projRes.json.project.id as string;
 
-  const mp4Bytes = Buffer.from([
-    0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d,
-    0x00, 0x00, 0x02, 0x00, 0x69, 0x73, 0x6f, 0x6d, 0x6d, 0x70, 0x34, 0x31,
-  ]);
+  const mp4Bytes = createPlayableDemoMp4Fixture();
   const fd = new FormData();
-  fd.append('file', new Blob([mp4Bytes], { type: 'video/mp4' }), 'submarines_master.mp4');
+  fd.append('file', new Blob([new Uint8Array(mp4Bytes)], { type: 'video/mp4' }), 'submarines_master.mp4');
   fd.append('assetType', 'MASTER_VIDEO');
   fd.append('projectId', projectId);
   const uploadRes = await fetch(`${baseUrl}/workspaces/${wsId}/assets/upload`, {
     method: 'POST',
-    headers: { Cookie: ownerCookie, 'X-Requested-With': 'CreatorOS-Web' },
+    headers: { Cookie: ownerCookie, 'X-CSRF-Token': ownerCsrf },
     body: fd,
   });
-  assert.equal(uploadRes.status, 201);
-  const uploadJson = (await uploadRes.json()) as { asset: { id: string } };
-  const assetId = uploadJson.asset.id;
+  const uploadJson = (await uploadRes.json()) as { asset?: { id: string }; error?: unknown };
+  assert.equal(uploadRes.status, 201, JSON.stringify(uploadJson));
+  const assetId = uploadJson.asset!.id;
 
   // 6. Connect YouTube, Instagram Professional, and TikTok via OAuth URL + Callback
   for (const platform of ['youtube', 'instagram', 'tiktok'] as const) {
@@ -498,14 +520,18 @@ test('End-to-end v2.2 production flows: durable cookie session across restart, C
     const state = parsedUrl.searchParams.get('state');
     assert.ok(state);
 
-    // Complete callback
-    const cbRes = await fetch(`${originUrl}/auth/callback/${platform}?code=auth_code_123&state=${state}`);
+    // Complete callback (authenticated with initiating user's session cookie)
+    const cbRes = await fetch(`${originUrl}/auth/callback/${platform}?code=auth_code_123&state=${state}`, {
+      headers: { Cookie: ownerCookie },
+    });
     assert.equal(cbRes.status, 200);
     const html = await cbRes.text();
     assert.ok(html.includes('OAUTH_AUTH_SUCCESS'));
 
     // Replaying the same OAuth state MUST fail
-    const replayRes = await fetch(`${originUrl}/auth/callback/${platform}?code=auth_code_123&state=${state}`);
+    const replayRes = await fetch(`${originUrl}/auth/callback/${platform}?code=auth_code_123&state=${state}`, {
+      headers: { Cookie: ownerCookie },
+    });
     assert.equal(replayRes.status, 400);
   }
 
@@ -515,27 +541,49 @@ test('End-to-end v2.2 production flows: durable cookie session across restart, C
   assert.equal(rawStoreText.includes('ig_secret_access_token_xyz'), false);
   assert.equal(rawStoreText.includes('tt_secret_access_token_xyz'), false);
 
-  // 8. Official API Publishing Contract Tests + Per-Platform Failure Isolation
+  // 8. Official API Publishing Contract Tests (Async 202 + Worker Drain) & Per-Platform Failure Isolation
+  // Approve platform metadata variants first (PUBLISH-02 strict preflight)
+  for (const platform of ['youtube', 'instagram', 'tiktok'] as const) {
+    const approveRes = await cookieRequest(`/workspaces/${wsId}/projects/${projectId}/variants/${platform}`, {
+      method: 'PATCH',
+      cookie: ownerCookie,
+      csrfToken: ownerCsrf,
+      body: {
+        manual: {
+          title: 'Why Submarines Implode',
+          captionDescription: 'Hull pressure physics explained in 45 seconds.',
+          hashtags: ['#physics', '#engineering'],
+        },
+        approvalState: 'APPROVED',
+      },
+    });
+    assert.equal(approveRes.status, 200);
+  }
+
   const ytJob = await cookieRequest(`/workspaces/${wsId}/publishing`, {
     method: 'POST',
     cookie: ownerCookie,
+    csrfToken: ownerCsrf,
     body: { projectId, platform: 'youtube', assetId },
   });
   const igJob = await cookieRequest(`/workspaces/${wsId}/publishing`, {
     method: 'POST',
     cookie: ownerCookie,
+    csrfToken: ownerCsrf,
     body: { projectId, platform: 'instagram', assetId },
   });
   const ttJob = await cookieRequest(`/workspaces/${wsId}/publishing`, {
     method: 'POST',
     cookie: ownerCookie,
+    csrfToken: ownerCsrf,
     body: { projectId, platform: 'tiktok', assetId },
   });
 
-  // 8a. TikTok unaudited app MUST block PUBLIC_TO_EVERYONE and succeed with SELF_ONLY
+  // 8a. TikTok unaudited app MUST block PUBLIC_TO_EVERYONE and enqueue+complete SELF_ONLY
   const ttBlocked = await cookieRequest(`/workspaces/${wsId}/publishing/${ttJob.json.job.id}/execute-official`, {
     method: 'POST',
     cookie: ownerCookie,
+    csrfToken: ownerCsrf,
     body: { userConfirmedLivePublish: true, tiktokPrivacyLevel: 'PUBLIC_TO_EVERYONE', idempotencyKey: 'tt-pub-1' },
   });
   assert.equal(ttBlocked.status, 403);
@@ -544,33 +592,47 @@ test('End-to-end v2.2 production flows: durable cookie session across restart, C
   const ttOk = await cookieRequest(`/workspaces/${wsId}/publishing/${ttJob.json.job.id}/execute-official`, {
     method: 'POST',
     cookie: ownerCookie,
+    csrfToken: ownerCsrf,
     body: { userConfirmedLivePublish: true, tiktokPrivacyLevel: 'SELF_ONLY', idempotencyKey: 'tt-self-1' },
   });
-  assert.equal(ttOk.status, 200);
-  assert.equal(ttOk.json.publishJob.status, 'PUBLISHED_API');
+  assert.equal(ttOk.status, 202);
+  await drainDueBackgroundJobs({ transport: mockHttpTransport });
+  const ttAfter = loadState().publishJobs.find((j) => j.id === ttJob.json.job.id);
+  assert.equal(ttAfter?.status, 'PUBLISHED_API');
 
   // 8b. Instagram upstream error fails ONLY Instagram; YouTube still succeeds independently!
   mockFailNextInstagramPublish = true;
-  const igFail = await cookieRequest(`/workspaces/${wsId}/publishing/${igJob.json.job.id}/execute-official`, {
+  const igEnqueue = await cookieRequest(`/workspaces/${wsId}/publishing/${igJob.json.job.id}/execute-official`, {
     method: 'POST',
     cookie: ownerCookie,
+    csrfToken: ownerCsrf,
     body: { userConfirmedLivePublish: true, idempotencyKey: 'ig-fail-1' },
   });
-  assert.equal(igFail.status, 502);
+  assert.equal(igEnqueue.status, 202);
 
-  const ytOk = await cookieRequest(`/workspaces/${wsId}/publishing/${ytJob.json.job.id}/execute-official`, {
+  const ytEnqueue = await cookieRequest(`/workspaces/${wsId}/publishing/${ytJob.json.job.id}/execute-official`, {
     method: 'POST',
     cookie: ownerCookie,
+    csrfToken: ownerCsrf,
     body: { userConfirmedLivePublish: true, idempotencyKey: 'yt-ok-1' },
   });
-  assert.equal(ytOk.status, 200);
-  assert.equal(ytOk.json.publishJob.status, 'PUBLISHED_API');
-  assert.equal(ytOk.json.publishJob.providerMediaId, 'yt_short_999');
+  assert.equal(ytEnqueue.status, 202);
+
+  await drainDueBackgroundJobs({ transport: mockHttpTransport });
+  const stateAfterBatch = loadState();
+  const igAfter = stateAfterBatch.publishJobs.find((j) => j.id === igJob.json.job.id);
+  const igBg = stateAfterBatch.backgroundJobs.find((b) => b.entityId === igJob.json.job.id);
+  const ytAfter = stateAfterBatch.publishJobs.find((j) => j.id === ytJob.json.job.id);
+  assert.equal(igBg?.status, 'RETRY_SCHEDULED');
+  assert.ok(igAfter?.providerErrorMessage);
+  assert.equal(ytAfter?.status, 'PUBLISHED_API');
+  assert.equal(ytAfter?.providerMediaId, 'yt_short_999');
 
   // Duplicate idempotency key deduplicates without re-uploading
   const ytDup = await cookieRequest(`/workspaces/${wsId}/publishing/${ytJob.json.job.id}/execute-official`, {
     method: 'POST',
     cookie: ownerCookie,
+    csrfToken: ownerCsrf,
     body: { userConfirmedLivePublish: true, idempotencyKey: 'yt-ok-1' },
   });
   assert.equal(ytDup.status, 200);
@@ -580,6 +642,7 @@ test('End-to-end v2.2 production flows: durable cookie session across restart, C
   const importRes = await cookieRequest(`/workspaces/${wsId}/analytics/import`, {
     method: 'POST',
     cookie: ownerCookie,
+    csrfToken: ownerCsrf,
     body: {
       format: 'csv',
       sourceLabel: 'Studio CSV',
@@ -619,6 +682,7 @@ test('End-to-end v2.2 production flows: durable cookie session across restart, C
   const ttReply = await cookieRequest(`/workspaces/${wsId}/comments/cmt_tt_test/reply`, {
     method: 'POST',
     cookie: ownerCookie,
+    csrfToken: ownerCsrf,
     body: { replyText: 'About 5 inches of titanium.', userConfirmedReply: true },
   });
   assert.equal(ttReply.status, 501);
@@ -628,11 +692,16 @@ test('End-to-end v2.2 production flows: durable cookie session across restart, C
   const discYt = await cookieRequest(`/workspaces/${wsId}/integrations/youtube`, {
     method: 'DELETE',
     cookie: ownerCookie,
+    csrfToken: ownerCsrf,
   });
   assert.equal(discYt.status, 200);
   assert.equal(discYt.json.revokedRemotely, true);
 
-  const logoutRes = await cookieRequest('/auth/logout', { method: 'POST', cookie: ownerCookie });
+  const logoutRes = await cookieRequest('/auth/logout', {
+    method: 'POST',
+    cookie: ownerCookie,
+    csrfToken: ownerCsrf,
+  });
   assert.equal(logoutRes.status, 200);
   const meAfterLogout = await cookieRequest('/auth/me', { cookie: ownerCookie });
   assert.equal(meAfterLogout.status, 401);

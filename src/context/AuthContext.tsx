@@ -1,6 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import type { AppLocale, AppTheme, PublicUser, UserPreferences, Workspace } from '../../shared/domain';
-import { apiRequest, setAccessToken } from '../lib/api';
+import { apiRequest, setAccessToken, setCsrfToken } from '../lib/api';
 
 interface AuthContextValue {
   user: PublicUser | null;
@@ -51,8 +51,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const applyAuthPayload = useCallback(
-    (payload: { token: string; user: PublicUser; workspaces: Workspace[] }, demo: boolean) => {
+    (
+      payload: { token: string; csrfToken?: string | null; user: PublicUser; workspaces: Workspace[] },
+      demo: boolean
+    ) => {
       setAccessToken(payload.token);
+      if (payload.csrfToken) {
+        setCsrfToken(payload.csrfToken);
+      }
       setUser(payload.user);
       applyUserPreferences(payload.user);
       setWorkspaces(payload.workspaces);
@@ -63,20 +69,24 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   );
 
   const enterDemo = useCallback(async () => {
-    const res = await apiRequest<{ token: string; user: PublicUser; workspaces: Workspace[] }>(
-      '/auth/demo',
-      { method: 'POST', token: null }
-    );
+    const res = await apiRequest<{
+      token: string;
+      csrfToken?: string;
+      user: PublicUser;
+      workspaces: Workspace[];
+    }>('/auth/demo', { method: 'POST', token: null });
     applyAuthPayload(res, true);
     return res.workspaces[0];
   }, [applyAuthPayload]);
 
   const login = useCallback(
     async (email: string, password: string) => {
-      const res = await apiRequest<{ token: string; user: PublicUser; workspaces: Workspace[] }>(
-        '/auth/login',
-        { method: 'POST', body: { email, password }, token: null }
-      );
+      const res = await apiRequest<{
+        token: string;
+        csrfToken?: string;
+        user: PublicUser;
+        workspaces: Workspace[];
+      }>('/auth/login', { method: 'POST', body: { email, password }, token: null });
       applyAuthPayload(res, false);
       return res.workspaces[0];
     },
@@ -90,10 +100,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       displayName: string;
       workspaceName?: string;
     }) => {
-      const res = await apiRequest<{ token: string; user: PublicUser; workspaces: Workspace[] }>(
-        '/auth/register',
-        { method: 'POST', body: payload, token: null }
-      );
+      const res = await apiRequest<{
+        token: string;
+        csrfToken?: string;
+        user: PublicUser;
+        workspaces: Workspace[];
+      }>('/auth/register', { method: 'POST', body: payload, token: null });
       applyAuthPayload(res, false);
       return res.workspaces[0];
     },
@@ -107,6 +119,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       // Ignore network errors during sign-out cleanup
     }
     setAccessToken(null);
+    setCsrfToken(null);
     setUser(null);
     setWorkspaces([]);
     setActiveWorkspaceId(null);
@@ -165,12 +178,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       try {
         const res = await apiRequest<{
           authenticated: boolean;
+          csrfToken?: string | null;
           user: PublicUser | null;
           isDemoSession: boolean;
           workspaces: Workspace[];
         }>('/auth/session', { token: null });
         if (!active) return;
         if (res.authenticated && res.user) {
+          if (res.csrfToken) {
+            setCsrfToken(res.csrfToken);
+          }
           setUser(res.user);
           applyUserPreferences(res.user);
           setWorkspaces(res.workspaces);

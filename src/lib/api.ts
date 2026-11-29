@@ -15,6 +15,7 @@ export class ApiError extends Error {
 // Optional in-memory fallback token alongside durable HttpOnly cookie session.
 // Never stored in localStorage or sessionStorage.
 let memoryAccessToken: string | null = null;
+let memoryCsrfToken: string | null = null;
 
 export function setAccessToken(token: string | null): void {
   memoryAccessToken = token;
@@ -22,6 +23,28 @@ export function setAccessToken(token: string | null): void {
 
 export function getAccessToken(): string | null {
   return memoryAccessToken;
+}
+
+export function setCsrfToken(token: string | null): void {
+  memoryCsrfToken = token;
+}
+
+export function getCsrfToken(): string | null {
+  if (memoryCsrfToken) return memoryCsrfToken;
+  if (typeof document !== 'undefined' && document.cookie) {
+    const match = document.cookie
+      .split(';')
+      .map((c) => c.trim())
+      .find((c) => c.startsWith('creator_os_csrf='));
+    if (match) {
+      try {
+        return decodeURIComponent(match.slice('creator_os_csrf='.length));
+      } catch {
+        return match.slice('creator_os_csrf='.length);
+      }
+    }
+  }
+  return null;
 }
 
 export async function apiRequest<T>(
@@ -33,20 +56,26 @@ export async function apiRequest<T>(
     headers?: Record<string, string>;
   } = {}
 ): Promise<T> {
+  const method = (options.method || 'GET').toUpperCase();
   const token = options.token !== undefined ? options.token : memoryAccessToken;
   const headers: Record<string, string> = {
-    'X-Requested-With': 'CreatorOS-Web',
-    ...(options.headers || {}),
+    ...options.headers,
   };
   if (token) {
     headers.Authorization = `Bearer ${token}`;
+  }
+  if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
+    const csrfToken = getCsrfToken();
+    if (csrfToken) {
+      headers['X-CSRF-Token'] = csrfToken;
+    }
   }
   if (options.body !== undefined) {
     headers['Content-Type'] = 'application/json';
   }
 
   const res = await fetch(`/api/v1${path}`, {
-    method: options.method || 'GET',
+    method,
     credentials: 'include',
     headers,
     body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
@@ -75,7 +104,10 @@ export function uploadAssetWithProgress<T>(
     const xhr = new XMLHttpRequest();
     xhr.open('POST', `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/assets/upload`);
     xhr.withCredentials = true;
-    xhr.setRequestHeader('X-Requested-With', 'CreatorOS-Web');
+    const csrfToken = getCsrfToken();
+    if (csrfToken) {
+      xhr.setRequestHeader('X-CSRF-Token', csrfToken);
+    }
     if (memoryAccessToken) {
       xhr.setRequestHeader('Authorization', `Bearer ${memoryAccessToken}`);
     }
@@ -123,9 +155,7 @@ export async function downloadAuthenticatedBlob(
   path: string,
   fallbackFilename: string
 ): Promise<void> {
-  const headers: Record<string, string> = {
-    'X-Requested-With': 'CreatorOS-Web',
-  };
+  const headers: Record<string, string> = {};
   if (memoryAccessToken) {
     headers.Authorization = `Bearer ${memoryAccessToken}`;
   }

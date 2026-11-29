@@ -1,8 +1,7 @@
+import crypto from 'node:crypto';
 import express, { type NextFunction, type Request, type Response } from 'express';
-import fs from 'node:fs';
 import type {
   PlatformKey,
-  PlatformVariant,
   Workspace,
   WorkspaceInvitation,
   WorkspaceRole,
@@ -15,11 +14,19 @@ import {
 import {
   checkQuotaLimit,
   defaultWorkspaceQuotas,
+  evaluateInviteRole,
+  evaluateMemberRemoval,
+  evaluateMemberRoleChange,
   hasWorkspacePermission,
   type WorkspacePermission,
 } from '../auth/rbac';
-import { createAssetAccessToken } from '../auth/security';
-import { logStructured } from '../middleware/security';
+import {
+  generateInvitationToken,
+  hashSessionToken,
+  parseCookies,
+  SESSION_COOKIE_NAME,
+} from '../auth/security';
+import { buildContentSecurityPolicy, logStructured } from '../middleware/security';
 import {
   assertAIProviderEnabled,
   getAIProviderStatus,
@@ -28,7 +35,8 @@ import {
 } from '../services/aiBoundary';
 import {
   buildDeterministicIntelligence,
-  parseManualAnalyticsImport,
+  parseManualAnalyticsImportDetailed,
+  persistAnalyticsBatch,
   summarizeAnalyticsSnapshots,
   type EngagementFormulaId,
 } from '../services/analyticsService';
@@ -36,48 +44,50 @@ import { applyManualMetadataEdit } from '../services/domainLogic';
 import {
   createBackgroundJobRecord,
   enqueueIdempotentJob,
-  transitionJobFailure,
-  transitionJobSuccess,
+  replayDeadLetterJob,
+  requestJobCancellation,
 } from '../services/jobQueue';
 import {
   buildPlatformOAuthUrl,
   exchangeOAuthCode,
-  executeOfficialPlatformPublish,
   refreshPlatformAccessToken,
   revokePlatformConnection,
   SocialAdapterError,
+  validateOfficialPublishPreflight,
   type HttpTransport,
 } from '../services/socialAdapters';
 import {
   getPlatformIntegrationsSnapshot,
   getPublicAppBaseUrl,
-  isOfficialApiAvailableForPlatform,
 } from '../services/socialCapabilities';
-import { resolveSafeStoragePath } from '../services/storage';
-import {
-  createStoreBackup,
-  listStoreBackups,
-  restoreStoreFromBackup,
-} from '../store/migration';
+import { dispatchBackgroundJob } from '../services/taskDispatcher';
+import { executeNextBackgroundJob } from '../services/workerEngine';
 import {
   appendActivityEvent,
   appendAuditEvent,
   appendNotification,
   computeWorkspaceUsage,
   getDemoAnalyticsFixture,
-  getStorePath,
   loadState,
   newId,
   saveState,
   toPublicSocialConnection,
 } from '../store/repository';
 import {
+  createWorkspaceBackup,
+  listWorkspaceBackups,
+  restoreWorkspaceBackup,
+} from '../store/workspaceBackup';
+import {
   acceptAiVariantSchema,
+  batchExecuteOfficialPublishSchema,
   executeOfficialPublishSchema,
   inviteMemberSchema,
   manualAnalyticsImportSchema,
   platformKeySchema,
   replyCommentSchema,
+  saveCommentDraftSchema,
+  transferOwnershipSchema,
   updateAssetSchema,
   updateMemberRoleSchema,
 } from '../validation/schemas';
@@ -267,7 +277,9 @@ export function registerV22WorkspaceRoutes(
           displayName: user?.displayName || 'Workspace Member',
         };
       });
-    const invitations = state.invitations.filter((i) => i.workspaceId === wsId);
+    const invitations = state.invitations
+      .filter((i) => i.workspaceId === wsId)
+      .map(({ tokenHash: _redacted, ...rest }) => rest);
     const quotas = req.workspace!.quotas || defaultWorkspaceQuotas();
     const usage = computeWorkspaceUsage(state, wsId);
     return res.json({
@@ -290,47 +302,50 @@ export function registerV22WorkspaceRoutes(
       if (!parsed.success) {
         return sendError(res, 400, 'VALIDATION_ERROR', parsed.error.issues[0]?.message || 'Invalid invitation');
       }
+
+      const rolePolicy = evaluateInviteRole(req.workspaceRole!, parsed.data.role);
+      if (!rolePolicy.allowed) {
+        return sendError(res, 403, rolePolicy.code || 'FORBIDDEN', rolePolicy.message || 'Cannot invite this role.');
+      }
+
       const wsId = req.workspace!.id;
       const state = loadState();
       const quotas = req.workspace!.quotas || defaultWorkspaceQuotas();
+      // computeWorkspaceUsage already counts members + active non-expired pending invitations (QUOTA-01)
       const usage = computeWorkspaceUsage(state, wsId);
-      const pendingCount = state.invitations.filter(
-        (i) => i.workspaceId === wsId && i.status === 'PENDING'
-      ).length;
-      const quotaCheck = checkQuotaLimit(quotas, { ...usage, seatsUsed: usage.seatsUsed + pendingCount }, 'seats', 1);
+      const quotaCheck = checkQuotaLimit(quotas, usage, 'seats', 1);
       if (!quotaCheck.allowed) {
         return sendError(res, 403, 'QUOTA_EXCEEDED', quotaCheck.message || 'Seat quota reached.');
       }
 
       const normalizedEmail = parsed.data.email.toLowerCase();
-      const now = new Date().toISOString();
-      const existingUser = state.users.find((u) => u.email.toLowerCase() === normalizedEmail && u.id !== 'usr_demo_creator_os');
-
-      // If invited user already exists, add them directly to the workspace membership so multi-tenant RBAC works immediately
-      if (existingUser) {
-        const alreadyMember = state.members.some(
-          (m) => m.workspaceId === wsId && m.userId === existingUser.id
-        );
-        if (alreadyMember) {
-          return sendError(res, 409, 'ALREADY_MEMBER', 'This user is already a member of the workspace.');
-        }
-        state.members.push({
-          workspaceId: wsId,
-          userId: existingUser.id,
-          role: parsed.data.role,
-          joinedAt: now,
-        });
+      const existingUser = state.users.find(
+        (u) => u.email.toLowerCase() === normalizedEmail && u.id !== 'usr_demo_creator_os'
+      );
+      if (
+        existingUser &&
+        state.members.some((m) => m.workspaceId === wsId && m.userId === existingUser.id)
+      ) {
+        return sendError(res, 409, 'ALREADY_MEMBER', 'This user is already a member of the workspace.');
       }
 
+      // SEC-05: Never auto-add existing users or auto-accept on signup.
+      // Issue a single-use hashed invitation token that the recipient must explicitly accept.
+      const now = new Date().toISOString();
+      const { rawToken, tokenHash } = generateInvitationToken();
       const invitation: WorkspaceInvitation = {
         id: newId('inv'),
         workspaceId: wsId,
         email: normalizedEmail,
         role: parsed.data.role,
-        status: existingUser ? 'ACCEPTED' : 'PENDING',
+        status: 'PENDING',
+        tokenHash,
+        deliveryStatus: 'LINK_ONLY_EMAIL_NOT_CONFIGURED',
         invitedBy: req.authUser!.email,
         createdAt: now,
         expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(),
+        acceptedAt: null,
+        acceptedByUserId: null,
       };
       state.invitations.unshift(invitation);
       appendAuditEvent(state, {
@@ -340,11 +355,21 @@ export function registerV22WorkspaceRoutes(
         action: 'MEMBER_INVITED',
         entityType: 'invitation',
         entityId: invitation.id,
-        summary: `Invited ${normalizedEmail} as ${parsed.data.role} (${invitation.status}).`,
-        metadata: { role: parsed.data.role, status: invitation.status },
+        summary: `Issued single-use invitation link for ${normalizedEmail} as ${parsed.data.role}.`,
+        metadata: { role: parsed.data.role, deliveryStatus: invitation.deliveryStatus ?? null },
       });
       saveState(state);
-      return res.status(201).json({ invitation });
+
+      const { tokenHash: _redacted, ...publicInvitation } = invitation;
+      const baseUrl = getPublicAppBaseUrl(getRequestOrigin(req));
+      const inviteUrl = `${baseUrl}/settings?inviteToken=${encodeURIComponent(rawToken)}`;
+      return res.status(201).json({
+        invitation: publicInvitation,
+        inviteToken: rawToken,
+        inviteUrl,
+        deliveryNote:
+          'Email delivery is not configured. Share this one-time invitation token or link directly with the invited recipient; it cannot be viewed again.',
+      });
     }
   );
 
@@ -362,14 +387,25 @@ export function registerV22WorkspaceRoutes(
         (m) => m.workspaceId === wsId && m.userId === req.params.userId
       );
       if (!target) return sendError(res, 404, 'MEMBER_NOT_FOUND', 'Workspace member not found.');
-      if (target.role === 'OWNER' && parsed.data.role !== 'OWNER') {
-        const ownersCount = state.members.filter(
-          (m) => m.workspaceId === wsId && m.role === 'OWNER'
-        ).length;
-        if (ownersCount <= 1) {
-          return sendError(res, 400, 'LAST_OWNER_PROTECTED', 'Workspace must retain at least one Owner.');
-        }
+
+      const ownersCount = state.members.filter(
+        (m) => m.workspaceId === wsId && m.role === 'OWNER'
+      ).length;
+
+      // Authoritative RBAC escalation & self-mutation guard (SEC-01)
+      const evaluation = evaluateMemberRoleChange({
+        actorRole: req.workspaceRole!,
+        targetCurrentRole: target.role,
+        targetNextRole: parsed.data.role,
+        isSelf: target.userId === req.authUser!.id,
+        ownersCount,
+      });
+      if (!evaluation.allowed) {
+        const status = evaluation.code === 'LAST_OWNER_REQUIRED' ? 400 : 403;
+        return sendError(res, status, evaluation.code || 'FORBIDDEN', evaluation.message || 'Role change forbidden.');
       }
+
+      const previousRole = target.role;
       target.role = parsed.data.role;
       appendAuditEvent(state, {
         workspaceId: wsId,
@@ -378,11 +414,116 @@ export function registerV22WorkspaceRoutes(
         action: 'MEMBER_ROLE_UPDATED',
         entityType: 'member',
         entityId: target.userId,
-        summary: `Changed workspace member role to ${target.role}.`,
-        metadata: { role: target.role },
+        summary: `Changed workspace member role from ${previousRole} to ${target.role}.`,
+        metadata: { previousRole, role: target.role },
       });
       saveState(state);
       return res.json({ member: target });
+    }
+  );
+
+  wsRouter.delete(
+    '/members/:userId',
+    requirePermission('members:manage'),
+    (req: WorkspaceAuthRequest, res) => {
+      if (req.workspace!.isDemo) {
+        return sendError(res, 403, 'DEMO_RESTRICTED', 'Cannot remove members from the Demo workspace.');
+      }
+      const wsId = req.workspace!.id;
+      const state = loadState();
+      const targetIdx = state.members.findIndex(
+        (m) => m.workspaceId === wsId && m.userId === req.params.userId
+      );
+      if (targetIdx === -1) return sendError(res, 404, 'MEMBER_NOT_FOUND', 'Workspace member not found.');
+
+      const target = state.members[targetIdx];
+      const ownersCount = state.members.filter(
+        (m) => m.workspaceId === wsId && m.role === 'OWNER'
+      ).length;
+
+      const evaluation = evaluateMemberRemoval({
+        actorRole: req.workspaceRole!,
+        targetCurrentRole: target.role,
+        isSelf: target.userId === req.authUser!.id,
+        ownersCount,
+      });
+      if (!evaluation.allowed) {
+        const status = evaluation.code === 'LAST_OWNER_REQUIRED' ? 400 : 403;
+        return sendError(res, status, evaluation.code || 'FORBIDDEN', evaluation.message || 'Member removal forbidden.');
+      }
+
+      state.members.splice(targetIdx, 1);
+      appendAuditEvent(state, {
+        workspaceId: wsId,
+        actorId: req.authUser!.id,
+        actorEmail: req.authUser!.email,
+        action: 'MEMBER_REMOVED',
+        entityType: 'member',
+        entityId: target.userId,
+        summary: `Removed member (${target.role}) from workspace.`,
+        metadata: { removedRole: target.role },
+      });
+      saveState(state);
+      return res.json({ removed: true, userId: target.userId });
+    }
+  );
+
+  wsRouter.post(
+    '/transfer-ownership',
+    requirePermission('workspace:transfer_ownership'),
+    (req: WorkspaceAuthRequest, res) => {
+      if (req.workspace!.isDemo) {
+        return sendError(res, 403, 'DEMO_RESTRICTED', 'Ownership transfer is disabled in the Demo workspace.');
+      }
+      const parsed = transferOwnershipSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return sendError(res, 400, 'VALIDATION_ERROR', parsed.error.issues[0]?.message || 'Invalid transfer request.');
+      }
+      if (parsed.data.confirmWorkspaceName !== req.workspace!.name) {
+        return sendError(
+          res,
+          400,
+          'CONFIRMATION_MISMATCH',
+          `Type the exact workspace name "${req.workspace!.name}" to confirm ownership transfer.`
+        );
+      }
+
+      const wsId = req.workspace!.id;
+      const state = loadState();
+      const actorMember = state.members.find(
+        (m) => m.workspaceId === wsId && m.userId === req.authUser!.id
+      );
+      const targetMember = state.members.find(
+        (m) => m.workspaceId === wsId && m.userId === parsed.data.targetUserId
+      );
+      if (!actorMember || actorMember.role !== 'OWNER') {
+        return sendError(res, 403, 'OWNER_ONLY_ACTION', 'Only a workspace OWNER can transfer ownership.');
+      }
+      if (!targetMember) {
+        return sendError(res, 404, 'MEMBER_NOT_FOUND', 'Target user is not a member of this workspace.');
+      }
+      if (targetMember.userId === actorMember.userId) {
+        return sendError(res, 400, 'INVALID_TRANSFER_TARGET', 'You are already an Owner of this workspace.');
+      }
+
+      targetMember.role = 'OWNER';
+      actorMember.role = 'ADMIN';
+      appendAuditEvent(state, {
+        workspaceId: wsId,
+        actorId: req.authUser!.id,
+        actorEmail: req.authUser!.email,
+        action: 'WORKSPACE_OWNERSHIP_TRANSFERRED',
+        entityType: 'workspace',
+        entityId: wsId,
+        summary: `Transferred workspace ownership to member ${targetMember.userId}; previous owner moved to ADMIN.`,
+        metadata: { newOwnerUserId: targetMember.userId, previousOwnerUserId: actorMember.userId },
+      });
+      saveState(state);
+      return res.json({
+        transferred: true,
+        newOwner: targetMember,
+        previousOwner: actorMember,
+      });
     }
   );
 
@@ -398,7 +539,8 @@ export function registerV22WorkspaceRoutes(
       if (!inv) return sendError(res, 404, 'INVITATION_NOT_FOUND', 'Invitation not found.');
       inv.status = 'REVOKED';
       saveState(state);
-      return res.json({ invitation: inv });
+      const { tokenHash: _redacted, ...publicInvitation } = inv;
+      return res.json({ invitation: publicInvitation });
     }
   );
 
@@ -411,52 +553,79 @@ export function registerV22WorkspaceRoutes(
     });
   });
 
-  wsRouter.get('/backups', requirePermission('workspace:manage'), (req: WorkspaceAuthRequest, res) => {
+  // Strictly tenant-scoped workspace backups with media checksum integrity (SEC-03, DATA-01, DATA-04)
+  wsRouter.get('/backups', requirePermission('workspace:backup_restore'), (req: WorkspaceAuthRequest, res) => {
+    const wsId = req.workspace!.id;
     const state = loadState();
     return res.json({
+      scope: 'WORKSPACE_ONLY',
+      workspaceId: wsId,
       schemaVersion: state.schemaVersion,
-      backups: listStoreBackups(getStorePath()),
+      backups: listWorkspaceBackups(wsId),
       migrationReports: state.migrationReports || [],
       quarantinedCount: (state.quarantinedRecords || []).length,
     });
   });
 
-  wsRouter.post('/backups', requirePermission('workspace:manage'), (req: WorkspaceAuthRequest, res) => {
+  wsRouter.post('/backups', requirePermission('workspace:backup_restore'), async (req: WorkspaceAuthRequest, res) => {
+    const wsId = req.workspace!.id;
     const state = loadState();
-    saveState(state);
-    const createdPath = createStoreBackup(getStorePath(), 'owner_snapshot');
-    appendAuditEvent(state, {
-      workspaceId: req.workspace!.id,
-      actorId: req.authUser!.id,
-      actorEmail: req.authUser!.email,
-      action: 'BACKUP_CREATED',
-      entityType: 'workspace',
-      entityId: req.workspace!.id,
-      summary: 'Created verified point-in-time workspace store backup.',
-      metadata: { created: Boolean(createdPath) },
-    });
-    saveState(state);
-    return res.status(201).json({
-      created: Boolean(createdPath),
-      backups: listStoreBackups(getStorePath()),
-    });
+    try {
+      const created = await createWorkspaceBackup(state, wsId, 'owner_snapshot');
+      appendAuditEvent(state, {
+        workspaceId: wsId,
+        actorId: req.authUser!.id,
+        actorEmail: req.authUser!.email,
+        action: 'WORKSPACE_BACKUP_CREATED',
+        entityType: 'workspace',
+        entityId: wsId,
+        summary: `Created tenant-scoped workspace backup "${created.filename}" (${created.manifest.mediaFiles.length} verified media file(s)).`,
+        metadata: { filename: created.filename, mediaCount: created.manifest.mediaFiles.length },
+      });
+      saveState(state);
+      return res.status(201).json({
+        created: true,
+        scope: 'WORKSPACE_ONLY',
+        filename: created.filename,
+        manifest: created.manifest,
+        backups: listWorkspaceBackups(wsId),
+      });
+    } catch (err) {
+      return sendError(res, 500, 'BACKUP_FAILED', (err as Error).message || 'Failed to create workspace backup.');
+    }
   });
 
-  wsRouter.post('/backups/restore', requirePermission('workspace:delete'), (req: WorkspaceAuthRequest, res) => {
+  wsRouter.post('/backups/restore', requirePermission('workspace:delete'), async (req: WorkspaceAuthRequest, res) => {
     if (req.workspace!.isDemo) {
       return sendError(res, 403, 'DEMO_RESTRICTED', 'Backup restore is restricted to live workspace Owners.');
     }
     const filename = typeof req.body?.filename === 'string' ? req.body.filename.trim() : '';
     if (!filename) return sendError(res, 400, 'VALIDATION_ERROR', 'Provide backup filename to restore.');
+    const wsId = req.workspace!.id;
+    const state = loadState();
     try {
-      const result = restoreStoreFromBackup(getStorePath(), filename);
+      const result = await restoreWorkspaceBackup(state, wsId, filename);
+      appendAuditEvent(state, {
+        workspaceId: wsId,
+        actorId: req.authUser!.id,
+        actorEmail: req.authUser!.email,
+        action: 'WORKSPACE_BACKUP_RESTORED',
+        entityType: 'workspace',
+        entityId: wsId,
+        summary: `Atomically restored tenant workspace from "${filename}" (${result.verifiedMediaCount} verified media asset(s)).`,
+        metadata: { filename, preRestoreFilename: result.preRestoreFilename },
+      });
+      saveState(state);
       return res.json(result);
     } catch (err) {
-      return sendError(res, 400, 'RESTORE_FAILED', (err as Error).message);
+      const msg = (err as Error).message || 'Restore failed.';
+      const status = msg.includes('CROSS_TENANT') ? 403 : 400;
+      return sendError(res, status, 'RESTORE_FAILED', msg);
     }
   });
 
-  wsRouter.delete('/', requirePermission('workspace:delete'), (req: WorkspaceAuthRequest, res) => {
+  // Complete workspace deletion with OAuth revocation, job cancellation, tombstone, and physical media purge (DATA-06)
+  wsRouter.delete('/', requirePermission('workspace:delete'), async (req: WorkspaceAuthRequest, res) => {
     if (req.workspace!.isDemo) {
       return sendError(res, 403, 'DEMO_RESTRICTED', 'The isolated Demo workspace cannot be deleted.');
     }
@@ -471,8 +640,32 @@ export function registerV22WorkspaceRoutes(
     }
     const wsId = req.workspace!.id;
     const state = loadState();
-    createStoreBackup(getStorePath(), `pre_delete_${wsId}`);
 
+    // 1. Pre-delete tenant-scoped safety backup
+    try {
+      await createWorkspaceBackup(state, wsId, 'pre_delete');
+    } catch {
+      // Proceed even if a media asset is already missing
+    }
+
+    // 2. Revoke remote OAuth tokens for all connected accounts
+    const wsConnections = state.socialConnections.filter((c) => c.workspaceId === wsId);
+    const revokedConnections: Array<{ platform: PlatformKey; revokedRemotely: boolean }> = [];
+    for (const conn of wsConnections) {
+      try {
+        const rev = await revokePlatformConnection(conn, options.httpTransport);
+        revokedConnections.push({ platform: conn.platform, revokedRemotely: rev.revokedRemotely });
+      } catch {
+        revokedConnections.push({ platform: conn.platform, revokedRemotely: false });
+      }
+    }
+
+    // 3. Collect all physical media storage paths before removing records
+    const storagePaths = state.assets
+      .filter((a) => a.workspaceId === wsId && a.storageRelPath)
+      .map((a) => a.storageRelPath);
+
+    // 4. Delete ALL workspace-scoped records across every collection (zero residue)
     state.workspaces = state.workspaces.filter((w) => w.id !== wsId);
     state.members = state.members.filter((m) => m.workspaceId !== wsId);
     state.channels = state.channels.filter((c) => c.workspaceId !== wsId);
@@ -486,13 +679,53 @@ export function registerV22WorkspaceRoutes(
     state.platformVariants = state.platformVariants.filter((v) => v.workspaceId !== wsId);
     state.publishJobs = state.publishJobs.filter((j) => j.workspaceId !== wsId);
     state.socialConnections = state.socialConnections.filter((c) => c.workspaceId !== wsId);
+    state.oauthPendingStates = state.oauthPendingStates.filter((o) => o.workspaceId !== wsId);
     state.backgroundJobs = state.backgroundJobs.filter((j) => j.workspaceId !== wsId);
+    state.activityEvents = state.activityEvents.filter((e) => e.workspaceId !== wsId);
+    state.auditEvents = state.auditEvents.filter((e) => e.workspaceId !== wsId);
+    state.aiUsageLogs = state.aiUsageLogs.filter((l) => l.workspaceId !== wsId);
+    state.rawAnalyticsBatches = state.rawAnalyticsBatches.filter((b) => b.workspaceId !== wsId);
+    state.normalizedMetrics = state.normalizedMetrics.filter((m) => m.workspaceId !== wsId);
     state.analyticsSnapshots = state.analyticsSnapshots.filter((a) => a.workspaceId !== wsId);
     state.comments = state.comments.filter((c) => c.workspaceId !== wsId);
     state.notifications = state.notifications.filter((n) => n.workspaceId !== wsId);
     state.invitations = state.invitations.filter((i) => i.workspaceId !== wsId);
+
+    // 5. Enqueue durable MEDIA_PURGE cleanup job + record tombstone
+    const now = new Date().toISOString();
+    const purgeJob = createBackgroundJobRecord({
+      workspaceId: wsId,
+      type: 'MEDIA_PURGE',
+      platform: null,
+      entityId: wsId,
+      idempotencyKey: `media_purge:${wsId}:${now}`,
+      payload: { storagePathsJson: JSON.stringify(storagePaths) },
+      createdBy: req.authUser!.id,
+    });
+    state.backgroundJobs.unshift(purgeJob);
+    state.workspaceTombstones.unshift({
+      workspaceId: wsId,
+      deletedAt: now,
+      deletedByUserId: req.authUser!.id,
+      mediaPurgeJobId: purgeJob.id,
+      purgedAssetCount: 0,
+    });
     saveState(state);
-    return res.json({ deletedWorkspaceId: wsId });
+
+    // Execute physical media purge immediately so local/object storage files are cleaned up deterministically
+    const purgeOutcome = await executeNextBackgroundJob({
+      targetJobId: purgeJob.id,
+      transport: options.httpTransport,
+    });
+
+    return res.json({
+      deleted: true,
+      deletedWorkspaceId: wsId,
+      revokedConnections,
+      mediaPurgeJobId: purgeJob.id,
+      mediaPurgeStatus: purgeOutcome.status,
+      mediaPurgeSummary: purgeOutcome.summary,
+    });
   });
 
   // =========================================================================
@@ -511,7 +744,22 @@ export function registerV22WorkspaceRoutes(
     if (parsed.data.originalName !== undefined) asset.originalName = parsed.data.originalName;
     if (parsed.data.notes !== undefined) asset.notes = parsed.data.notes;
     if (parsed.data.tags !== undefined) asset.tags = parsed.data.tags;
-    if (parsed.data.projectId !== undefined) asset.projectId = parsed.data.projectId;
+    if (parsed.data.projectId !== undefined) {
+      if (parsed.data.projectId !== null) {
+        const validProject = state.projects.find(
+          (p) => p.id === parsed.data.projectId && p.workspaceId === wsId
+        );
+        if (!validProject) {
+          return sendError(
+            res,
+            404,
+            'PROJECT_NOT_FOUND',
+            'Linked project does not belong to this workspace.'
+          );
+        }
+      }
+      asset.projectId = parsed.data.projectId;
+    }
     if (parsed.data.platformTarget !== undefined) asset.platformTarget = parsed.data.platformTarget;
     saveState(state);
     return res.json({ asset });
@@ -684,7 +932,7 @@ export function registerV22WorkspaceRoutes(
   );
 
   // =========================================================================
-  // OFFICIAL API PUBLISHING EXECUTION & DURABLE BACKGROUND JOB QUEUE
+  // OFFICIAL API PUBLISHING EXECUTION (ASYNC 202 QUEUE + PREFLIGHT + BATCH)
   // =========================================================================
 
   wsRouter.post(
@@ -714,37 +962,45 @@ export function registerV22WorkspaceRoutes(
       const job = state.publishJobs.find((j) => j.id === req.params.jobId && j.workspaceId === wsId);
       if (!job) return sendError(res, 404, 'PUBLISH_JOB_NOT_FOUND', 'Publishing job not found.');
 
-      const wsConnections = state.socialConnections.filter((c) => c.workspaceId === wsId);
-      const gate = isOfficialApiAvailableForPlatform(job.platform, wsConnections);
-      const connection = wsConnections.find((c) => c.platform === job.platform);
-
-      if (!gate.available || !connection) {
-        return sendError(res, 409, 'OFFICIAL_API_NOT_READY', gate.reason);
+      const now = new Date().toISOString();
+      if (parsed.data.tiktokPrivacyLevel) {
+        job.tiktokPrivacyLevel = parsed.data.tiktokPrivacyLevel;
+      }
+      if (parsed.data.tiktokPublishMode) {
+        job.tiktokPublishMode = parsed.data.tiktokPublishMode;
+      }
+      if (parsed.data.scheduledAt) {
+        job.plannedDate = parsed.data.scheduledAt;
       }
 
-      const asset = job.assetId
-        ? state.assets.find((a) => a.id === job.assetId && a.workspaceId === wsId && !a.deletedAt)
-        : null;
-      if (!asset) {
-        return sendError(res, 400, 'ASSET_REQUIRED', 'Attach an uploaded video asset before executing Official API publish.');
+      // Run strict preflight validation (video MIME, file presence, metadata limits, OAuth/scopes/audit, TikTok mode) (PUBLISH-01, PUBLISH-02)
+      let preflight;
+      try {
+        preflight = validateOfficialPublishPreflight({
+          state,
+          workspaceId: wsId,
+          job: {
+            ...job,
+            deliveryMode: 'OFFICIAL_API',
+            publicationMethod: 'OFFICIAL_API',
+            userConfirmedLivePublish: true,
+          },
+        });
+      } catch (err) {
+        const adapterErr =
+          err instanceof SocialAdapterError
+            ? err
+            : new SocialAdapterError('PREFLIGHT_FAILED', (err as Error).message, 400, false);
+        return sendError(res, adapterErr.statusCode, adapterErr.code, adapterErr.message);
       }
-
-      const variant = state.platformVariants.find(
-        (v) => v.projectId === job.projectId && v.platform === job.platform && v.workspaceId === wsId
-      );
-      if (!variant) {
-        return sendError(res, 400, 'METADATA_REQUIRED', 'Platform metadata variant is required.');
-      }
-
-      const absPath = resolveSafeStoragePath(asset.storageRelPath);
-      if (!fs.existsSync(absPath)) {
-        return sendError(res, 404, 'ASSET_FILE_MISSING', 'Media file missing in private storage.');
-      }
-      const videoBuffer = fs.readFileSync(absPath);
 
       const idempotencyKey =
         parsed.data.idempotencyKey ||
-        String(req.headers['idempotency-key'] || `pub:${job.id}:v${variant.version}`);
+        String(req.headers['idempotency-key'] || `pub:${job.id}:v${preflight.variant.version}`);
+
+      const runAt = parsed.data.scheduledAt && new Date(parsed.data.scheduledAt).getTime() > Date.now()
+        ? new Date(parsed.data.scheduledAt).toISOString()
+        : now;
 
       const candidateBg = createBackgroundJobRecord({
         workspaceId: wsId,
@@ -752,129 +1008,177 @@ export function registerV22WorkspaceRoutes(
         platform: job.platform,
         entityId: job.id,
         idempotencyKey,
-        payload: { publishJobId: job.id, platform: job.platform, assetId: asset.id },
+        runAt,
+        payload: {
+          publishJobId: job.id,
+          platform: job.platform,
+          assetId: preflight.asset.id,
+          tiktokPublishMode: job.tiktokPublishMode || null,
+          requestOrigin: getRequestOrigin(req),
+        },
         createdBy: req.authUser!.id,
       });
 
       const { job: bgJob, deduplicated } = enqueueIdempotentJob(state.backgroundJobs, candidateBg);
       if (deduplicated) {
-        return res.status(200).json({ deduplicated: true, backgroundJob: bgJob, publishJob: job });
+        return res.status(200).json({
+          accepted: true,
+          deduplicated: true,
+          backgroundJob: bgJob,
+          publishJob: job,
+        });
       }
 
-      bgJob.status = 'RUNNING';
-      bgJob.startedAt = new Date().toISOString();
       state.backgroundJobs.unshift(bgJob);
-
       job.deliveryMode = 'OFFICIAL_API';
       job.publicationMethod = 'OFFICIAL_API';
       job.userConfirmedLivePublish = true;
       job.tiktokPrivacyLevel = parsed.data.tiktokPrivacyLevel || job.tiktokPrivacyLevel || 'SELF_ONLY';
+      job.tiktokPublishMode = parsed.data.tiktokPublishMode || job.tiktokPublishMode || null;
       job.idempotencyKey = idempotencyKey;
-      job.status = 'UPLOADING_API';
-      job.updatedAt = new Date().toISOString();
+      job.status = runAt > now ? 'SCHEDULED' : 'QUEUED_FOR_API';
+      job.providerErrorMessage = null;
+      job.updatedAt = now;
+
+      appendAuditEvent(state, {
+        workspaceId: wsId,
+        actorId: req.authUser!.id,
+        actorEmail: req.authUser!.email,
+        action: 'OFFICIAL_API_PUBLISH_QUEUED',
+        entityType: 'publishJob',
+        entityId: job.id,
+        summary: `Queued Official API ${job.platform} publish job (${bgJob.id}) for asynchronous worker execution.`,
+        metadata: {
+          platform: job.platform,
+          backgroundJobId: bgJob.id,
+          tiktokMode: job.tiktokPublishMode || null,
+          scheduledFor: runAt,
+        },
+      });
       saveState(state);
 
-      // Build short-lived signed URL for Instagram container API if needed
-      const assetToken = createAssetAccessToken(asset.id, wsId, req.authUser!.id, 'inline', 600);
-      const signedMediaUrl = `${getPublicAppBaseUrl(getRequestOrigin(req))}/api/v1/assets/stream?token=${encodeURIComponent(assetToken)}`;
+      // Dispatch asynchronously via Cloud Tasks or local worker (JOB-01 — never blocks HTTP request!)
+      const dispatch = await dispatchBackgroundJob(bgJob, {
+        onLocalExecute: async (jobId) => {
+          await executeNextBackgroundJob({
+            targetJobId: jobId,
+            transport: options.httpTransport,
+          });
+        },
+      });
 
-      try {
-        const outcome = await executeOfficialPlatformPublish(
-          {
-            connection,
-            job,
-            variant,
-            asset,
-            videoBuffer,
-            publicMediaUrl: signedMediaUrl,
-          },
-          options.httpTransport
-        );
+      return res.status(202).json({
+        accepted: true,
+        deduplicated: false,
+        publishJob: job,
+        backgroundJob: bgJob,
+        dispatch,
+      });
+    }
+  );
 
-        const completedBg = transitionJobSuccess(
-          bgJob,
-          `Official API ${outcome.finalStatus} (mediaId=${outcome.providerMediaId})`
-        );
-        const bgIdx = state.backgroundJobs.findIndex((b) => b.id === bgJob.id);
-        if (bgIdx !== -1) state.backgroundJobs[bgIdx] = completedBg;
-
-        job.status = outcome.finalStatus;
-        job.providerRequestId = outcome.providerRequestId;
-        job.providerMediaId = outcome.providerMediaId;
-        job.providerErrorMessage = null;
-        job.userProvidedPublicUrl = outcome.publicUrl;
-        job.userProvidedPublishedAt = outcome.publishedAt;
-        job.confirmedAt = outcome.publishedAt;
-        job.confirmedBy = req.authUser!.email;
-        job.confirmationProvenance = 'OFFICIAL_API_CONFIRMED';
-        job.updatedAt = outcome.publishedAt;
-
-        appendNotification(state, {
-          workspaceId: wsId,
-          level: 'SUCCESS',
-          title: `${job.platform.toUpperCase()} Official API ${outcome.finalStatus === 'PUBLISHED_API' ? 'Published' : 'Processing'}`,
-          message: `Returned media ID: ${outcome.providerMediaId}`,
-          actionUrl: '/publishing',
-        });
-        appendAuditEvent(state, {
-          workspaceId: wsId,
-          actorId: req.authUser!.id,
-          actorEmail: req.authUser!.email,
-          action: 'OFFICIAL_API_PUBLISH_EXECUTED',
-          entityType: 'publishJob',
-          entityId: job.id,
-          summary: `Executed official ${job.platform} API publish (${outcome.finalStatus}).`,
-          metadata: {
-            platform: job.platform,
-            providerMediaId: outcome.providerMediaId,
-            finalStatus: outcome.finalStatus,
-          },
-        });
-        saveState(state);
-
-        return res.json({
-          publishJob: job,
-          backgroundJob: completedBg,
-          outcome,
-        });
-      } catch (err) {
-        const adapterErr =
-          err instanceof SocialAdapterError
-            ? err
-            : new SocialAdapterError('OFFICIAL_PUBLISH_FAILED', (err as Error).message, 502, true);
-
-        const failedBg = transitionJobFailure(
-          bgJob,
-          adapterErr.code,
-          adapterErr.message,
-          adapterErr.retryable
-        );
-        const bgIdx = state.backgroundJobs.findIndex((b) => b.id === bgJob.id);
-        if (bgIdx !== -1) state.backgroundJobs[bgIdx] = failedBg;
-
-        job.status =
-          adapterErr.statusCode === 401
-            ? 'NEEDS_REAUTHORIZATION'
-            : adapterErr.code.includes('AUDIT') || adapterErr.code.includes('INELIGIBLE')
-              ? 'BLOCKED_PLATFORM_REQUIREMENT'
-              : 'FAILED';
-        job.providerErrorMessage = adapterErr.message;
-        job.updatedAt = new Date().toISOString();
-
-        appendNotification(state, {
-          workspaceId: wsId,
-          level: 'ERROR',
-          title: `${job.platform.toUpperCase()} Publish Failed`,
-          message: adapterErr.message,
-          actionUrl: '/publishing',
-        });
-        saveState(state);
-
-        return sendError(res, adapterErr.statusCode, adapterErr.code, adapterErr.message, {
-          backgroundJob: failedBg,
-          publishJob: job,
-        });
+  // Batch multi-platform official publish: creates independent child jobs per destination (PUBLISH-02)
+  wsRouter.post(
+    '/publishing/batch-execute',
+    requirePermission('publishing:execute'),
+    async (req: WorkspaceAuthRequest, res) => {
+      if (req.workspace!.isDemo) {
+        return sendError(res, 403, 'DEMO_RESTRICTED', 'Official API publishing is blocked in the Demo workspace.');
       }
+      const parsed = batchExecuteOfficialPublishSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return sendError(res, 400, 'VALIDATION_ERROR', parsed.error.issues[0]?.message || 'Invalid batch publish request.');
+      }
+
+      const wsId = req.workspace!.id;
+      const state = loadState();
+      const batchId = newId('batch');
+      const now = new Date().toISOString();
+      const queued: Array<{ publishJobId: string; platform: PlatformKey; backgroundJobId: string; deduplicated: boolean }> = [];
+      const rejected: Array<{ publishJobId: string; platform: PlatformKey | null; code: string; message: string }> = [];
+
+      for (const pubId of parsed.data.publishJobIds) {
+        const job = state.publishJobs.find((j) => j.id === pubId && j.workspaceId === wsId);
+        if (!job) {
+          rejected.push({ publishJobId: pubId, platform: null, code: 'PUBLISH_JOB_NOT_FOUND', message: 'Publishing job not found.' });
+          continue;
+        }
+        if (parsed.data.tiktokPrivacyLevel) job.tiktokPrivacyLevel = parsed.data.tiktokPrivacyLevel;
+        if (parsed.data.tiktokPublishMode) job.tiktokPublishMode = parsed.data.tiktokPublishMode;
+
+        try {
+          const preflight = validateOfficialPublishPreflight({
+            state,
+            workspaceId: wsId,
+            job: {
+              ...job,
+              deliveryMode: 'OFFICIAL_API',
+              publicationMethod: 'OFFICIAL_API',
+              userConfirmedLivePublish: true,
+            },
+          });
+          const idempotencyKey = `batch:${batchId}:${job.id}:v${preflight.variant.version}`;
+          const candidateBg = createBackgroundJobRecord({
+            workspaceId: wsId,
+            type: 'OFFICIAL_PUBLISH',
+            platform: job.platform,
+            entityId: job.id,
+            idempotencyKey,
+            payload: {
+              batchId,
+              publishJobId: job.id,
+              platform: job.platform,
+              assetId: preflight.asset.id,
+              tiktokPublishMode: job.tiktokPublishMode || null,
+              requestOrigin: getRequestOrigin(req),
+            },
+            createdBy: req.authUser!.id,
+          });
+          const { job: bgJob, deduplicated } = enqueueIdempotentJob(state.backgroundJobs, candidateBg);
+          if (!deduplicated) {
+            state.backgroundJobs.unshift(bgJob);
+          }
+          job.batchId = batchId;
+          job.deliveryMode = 'OFFICIAL_API';
+          job.publicationMethod = 'OFFICIAL_API';
+          job.userConfirmedLivePublish = true;
+          job.idempotencyKey = idempotencyKey;
+          job.status = 'QUEUED_FOR_API';
+          job.updatedAt = now;
+          queued.push({ publishJobId: job.id, platform: job.platform, backgroundJobId: bgJob.id, deduplicated });
+        } catch (err) {
+          const adapterErr =
+            err instanceof SocialAdapterError
+              ? err
+              : new SocialAdapterError('PREFLIGHT_FAILED', (err as Error).message, 400, false);
+          rejected.push({
+            publishJobId: job.id,
+            platform: job.platform,
+            code: adapterErr.code,
+            message: adapterErr.message,
+          });
+        }
+      }
+
+      saveState(state);
+
+      // Independently dispatch every queued child job so failure on one platform never blocks another
+      for (const item of queued) {
+        const bg = state.backgroundJobs.find((b) => b.id === item.backgroundJobId);
+        if (bg && !item.deduplicated) {
+          await dispatchBackgroundJob(bg, {
+            onLocalExecute: async (jobId) => {
+              await executeNextBackgroundJob({ targetJobId: jobId, transport: options.httpTransport });
+            },
+          });
+        }
+      }
+
+      return res.status(202).json({
+        batchId,
+        queued,
+        rejected,
+      });
     }
   );
 
@@ -890,30 +1194,35 @@ export function registerV22WorkspaceRoutes(
     const state = loadState();
     const job = state.backgroundJobs.find((j) => j.id === req.params.jobId && j.workspaceId === wsId);
     if (!job) return sendError(res, 404, 'JOB_NOT_FOUND', 'Background job not found.');
-    if (job.status === 'SUCCEEDED') {
-      return sendError(res, 409, 'JOB_ALREADY_COMPLETED', 'Completed jobs cannot be cancelled.');
+    if (job.status === 'SUCCEEDED' || job.status === 'CANCELLED') {
+      return sendError(res, 409, 'JOB_ALREADY_TERMINAL', `Jobs in ${job.status} state cannot be cancelled.`);
     }
-    job.status = 'CANCELLED';
-    job.updatedAt = new Date().toISOString();
-    job.completedAt = job.updatedAt;
+    requestJobCancellation(job);
     saveState(state);
     return res.json({ job });
   });
 
-  wsRouter.post('/jobs/:jobId/retry', requirePermission('publishing:execute'), (req: WorkspaceAuthRequest, res) => {
+  wsRouter.post('/jobs/:jobId/retry', requirePermission('publishing:execute'), async (req: WorkspaceAuthRequest, res) => {
     const wsId = req.workspace!.id;
     const state = loadState();
     const job = state.backgroundJobs.find((j) => j.id === req.params.jobId && j.workspaceId === wsId);
     if (!job) return sendError(res, 404, 'JOB_NOT_FOUND', 'Background job not found.');
-    job.status = 'PENDING';
-    job.nextRunAt = new Date().toISOString();
-    job.updatedAt = job.nextRunAt;
+    try {
+      replayDeadLetterJob(job);
+    } catch (err) {
+      return sendError(res, 409, 'JOB_NOT_REPLAYABLE', (err as Error).message);
+    }
     saveState(state);
-    return res.json({ job });
+    await dispatchBackgroundJob(job, {
+      onLocalExecute: async (jobId) => {
+        await executeNextBackgroundJob({ targetJobId: jobId, transport: options.httpTransport });
+      },
+    });
+    return res.status(202).json({ replayed: true, job });
   });
 
   // =========================================================================
-  // ANALYTICS (RAW + NORMALIZED + MANUAL IMPORT + SYNC)
+  // ANALYTICS (IMMUTABLE RAW BATCH + DEDUPLICATED NORMALIZED FACTS + MULTI-PLATFORM SYNC)
   // =========================================================================
 
   wsRouter.get('/analytics/summary', (req: WorkspaceAuthRequest, res) => {
@@ -943,6 +1252,8 @@ export function registerV22WorkspaceRoutes(
       demoFixture: req.workspace!.isDemo ? getDemoAnalyticsFixture() : null,
       normalizedSummary: summary,
       snapshots: platformFilter === 'all' ? snapshots : snapshots.filter((s) => s.platform === platformFilter),
+      rawBatchCount: state.rawAnalyticsBatches.filter((b) => b.workspaceId === wsId).length,
+      normalizedFactCount: state.normalizedMetrics.filter((m) => m.workspaceId === wsId).length,
       confirmedPublications: confirmedManualJobs,
       platforms: getPlatformIntegrationsSnapshot(wsConnections, getRequestOrigin(req)),
     });
@@ -958,14 +1269,30 @@ export function registerV22WorkspaceRoutes(
       }
       const wsId = req.workspace!.id;
       try {
-        const imported = parseManualAnalyticsImport({
+        const detailed = parseManualAnalyticsImportDetailed({
           workspaceId: wsId,
           format: parsed.data.format,
           content: parsed.data.content,
           sourceLabel: parsed.data.sourceLabel,
         });
         const state = loadState();
-        state.analyticsSnapshots.unshift(...imported);
+        const persisted = persistAnalyticsBatch({
+          state,
+          workspaceId: wsId,
+          provenance: 'MANUAL_IMPORT',
+          sourceApi: `Manual ${parsed.data.format.toUpperCase()} Import (${parsed.data.sourceLabel})`,
+          sourceVersion: 'v2.3-rfc4180',
+          importedBy: req.authUser!.email,
+          rawPayload: {
+            format: parsed.data.format,
+            sourceLabel: parsed.data.sourceLabel,
+            contentPreview: parsed.data.content.slice(0, 4000),
+          },
+          snapshots: detailed.snapshots,
+          rowErrors: detailed.rowErrors,
+        });
+        const importedCount = persisted.snapshotsAdded.length;
+        const batchIds = persisted.batches.map((b) => b.id);
         appendAuditEvent(state, {
           workspaceId: wsId,
           actorId: req.authUser!.id,
@@ -973,18 +1300,30 @@ export function registerV22WorkspaceRoutes(
           action: 'MANUAL_ANALYTICS_IMPORTED',
           entityType: 'analytics',
           entityId: wsId,
-          summary: `Imported ${imported.length} labeled MANUAL_IMPORT analytics snapshot(s) from "${parsed.data.sourceLabel}".`,
-          metadata: { count: imported.length, format: parsed.data.format },
+          summary: `Imported ${importedCount} MANUAL_IMPORT snapshot(s) (${persisted.deduplicatedCount} deduplicated, ${detailed.rowErrors.length} row error(s)) from "${parsed.data.sourceLabel}".`,
+          metadata: {
+            importedCount,
+            deduplicatedCount: persisted.deduplicatedCount,
+            rowErrorCount: detailed.rowErrors.length,
+            batchCount: batchIds.length,
+          },
         });
         saveState(state);
-        return res.status(201).json({ importedCount: imported.length, snapshots: imported });
+        return res.status(201).json({
+          importedCount,
+          deduplicatedCount: persisted.deduplicatedCount,
+          rowErrors: detailed.rowErrors,
+          batchIds,
+          snapshots: persisted.snapshotsAdded,
+        });
       } catch (err) {
         return sendError(res, 400, 'ANALYTICS_IMPORT_ERROR', (err as Error).message);
       }
     }
   );
 
-  wsRouter.post('/analytics/sync', requirePermission('analytics:read'), (req: WorkspaceAuthRequest, res) => {
+  // Per-platform analytics sync: enqueues independent durable jobs for EVERY eligible connected platform (INT-02)
+  wsRouter.post('/analytics/sync', requirePermission('analytics:read'), async (req: WorkspaceAuthRequest, res) => {
     const wsId = req.workspace!.id;
     const state = loadState();
     const wsConnections = state.socialConnections.filter(
@@ -998,24 +1337,72 @@ export function registerV22WorkspaceRoutes(
         'No connected official social accounts exist in this workspace. Connect YouTube, Instagram Professional, or TikTok in Connected Accounts, or import labeled CSV/JSON exports.'
       );
     }
-    const job = createBackgroundJobRecord({
-      workspaceId: wsId,
-      type: 'ANALYTICS_SYNC',
-      platform: wsConnections[0].platform,
-      entityId: wsId,
-      idempotencyKey: `anl_sync:${wsId}:${new Date().toISOString().slice(0, 13)}`,
-      createdBy: req.authUser!.id,
-    });
-    const { job: savedJob, deduplicated } = enqueueIdempotentJob(state.backgroundJobs, job);
-    if (!deduplicated) {
-      state.backgroundJobs.unshift(savedJob);
-      saveState(state);
+
+    const capabilities = getPlatformIntegrationsSnapshot(wsConnections, getRequestOrigin(req));
+    const hourBucket = new Date().toISOString().slice(0, 13);
+    const queuedJobs = [];
+    const skippedPlatforms: Array<{ platform: PlatformKey; reason: string }> = [];
+
+    for (const conn of wsConnections) {
+      const cap = capabilities.find((c) => c.platform === conn.platform);
+      const analyticsCap = cap?.capabilities.find(
+        (entry) => entry.key === 'accountInsights' || entry.key === 'videoInsights'
+      );
+      if (!analyticsCap || analyticsCap.state !== 'supported') {
+        skippedPlatforms.push({
+          platform: conn.platform,
+          reason: analyticsCap?.explanation || `Analytics scope not granted for ${conn.platform}.`,
+        });
+        continue;
+      }
+      const candidate = createBackgroundJobRecord({
+        workspaceId: wsId,
+        type: 'ANALYTICS_SYNC',
+        platform: conn.platform,
+        entityId: conn.id,
+        idempotencyKey: `anl_sync:${wsId}:${conn.platform}:${hourBucket}`,
+        payload: { connectionId: conn.id, platform: conn.platform },
+        createdBy: req.authUser!.id,
+      });
+      const { job: savedJob, deduplicated } = enqueueIdempotentJob(state.backgroundJobs, candidate);
+      if (!deduplicated) {
+        state.backgroundJobs.unshift(savedJob);
+      }
+      queuedJobs.push({ job: savedJob, deduplicated });
     }
-    return res.status(202).json({ queued: true, deduplicated, job: savedJob });
+
+    if (queuedJobs.length === 0) {
+      return sendError(
+        res,
+        409,
+        'ANALYTICS_SCOPES_MISSING',
+        skippedPlatforms.map((s) => `${s.platform}: ${s.reason}`).join(' ')
+      );
+    }
+
+    saveState(state);
+
+    for (const item of queuedJobs) {
+      if (!item.deduplicated) {
+        await dispatchBackgroundJob(item.job, {
+          onLocalExecute: async (jobId) => {
+            await executeNextBackgroundJob({ targetJobId: jobId, transport: options.httpTransport });
+          },
+        });
+      }
+    }
+
+    return res.status(202).json({
+      queued: true,
+      jobs: queuedJobs.map((q) => q.job),
+      job: queuedJobs[0].job,
+      deduplicated: queuedJobs.every((q) => q.deduplicated),
+      skippedPlatforms,
+    });
   });
 
   // =========================================================================
-  // UNIFIED COMMENTS INBOX & CAPABILITY HANDLING
+  // UNIFIED COMMENTS INBOX & HONEST REPLY EXECUTION (INT-01, INT-02)
   // =========================================================================
 
   wsRouter.get('/comments', (req: WorkspaceAuthRequest, res) => {
@@ -1040,10 +1427,113 @@ export function registerV22WorkspaceRoutes(
     });
   });
 
+  wsRouter.post('/comments/sync', requirePermission('comments:moderate'), async (req: WorkspaceAuthRequest, res) => {
+    if (req.workspace!.isDemo) {
+      return sendError(res, 403, 'DEMO_RESTRICTED', 'Live comment sync is disabled in the Demo workspace.');
+    }
+    const wsId = req.workspace!.id;
+    const state = loadState();
+    const wsConnections = state.socialConnections.filter(
+      (c) => c.workspaceId === wsId && c.status === 'CONNECTED'
+    );
+    if (wsConnections.length === 0) {
+      return sendError(
+        res,
+        503,
+        'COMMENTS_API_NOT_CONFIGURED',
+        'No connected official social accounts exist for comment sync.'
+      );
+    }
+
+    const capabilities = getPlatformIntegrationsSnapshot(wsConnections, getRequestOrigin(req));
+    const hourBucket = new Date().toISOString().slice(0, 13);
+    const queuedJobs = [];
+    const skippedPlatforms: Array<{ platform: PlatformKey; reason: string }> = [];
+
+    for (const conn of wsConnections) {
+      const cap = capabilities.find((c) => c.platform === conn.platform);
+      const commentsReadCap = cap?.capabilities.find((entry) => entry.key === 'commentsRead');
+      if (!commentsReadCap || commentsReadCap.state !== 'supported') {
+        skippedPlatforms.push({
+          platform: conn.platform,
+          reason:
+            conn.platform === 'tiktok'
+              ? 'TikTok public creator APIs do not support comment inbox sync.'
+              : commentsReadCap?.explanation || `Comment moderation scope not granted for ${conn.platform}.`,
+        });
+        continue;
+      }
+      const candidate = createBackgroundJobRecord({
+        workspaceId: wsId,
+        type: 'COMMENTS_SYNC',
+        platform: conn.platform,
+        entityId: conn.id,
+        idempotencyKey: `cmt_sync:${wsId}:${conn.platform}:${hourBucket}`,
+        payload: { connectionId: conn.id, platform: conn.platform },
+        createdBy: req.authUser!.id,
+      });
+      const { job: savedJob, deduplicated } = enqueueIdempotentJob(state.backgroundJobs, candidate);
+      if (!deduplicated) {
+        state.backgroundJobs.unshift(savedJob);
+      }
+      queuedJobs.push({ job: savedJob, deduplicated });
+    }
+
+    if (queuedJobs.length === 0) {
+      return sendError(
+        res,
+        409,
+        'COMMENTS_SYNC_UNAVAILABLE',
+        skippedPlatforms.map((s) => `${s.platform}: ${s.reason}`).join(' ')
+      );
+    }
+
+    saveState(state);
+    for (const item of queuedJobs) {
+      if (!item.deduplicated) {
+        await dispatchBackgroundJob(item.job, {
+          onLocalExecute: async (jobId) => {
+            await executeNextBackgroundJob({ targetJobId: jobId, transport: options.httpTransport });
+          },
+        });
+      }
+    }
+
+    return res.status(202).json({
+      queued: true,
+      jobs: queuedJobs.map((q) => q.job),
+      skippedPlatforms,
+    });
+  });
+
+  // Save reply draft without ever claiming the comment was REPLIED (INT-01)
+  wsRouter.post(
+    '/comments/:commentId/draft',
+    requirePermission('comments:moderate'),
+    (req: WorkspaceAuthRequest, res) => {
+      const parsed = saveCommentDraftSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return sendError(res, 400, 'VALIDATION_ERROR', 'Provide reply draft text.');
+      }
+      const wsId = req.workspace!.id;
+      const state = loadState();
+      const comment = state.comments.find((c) => c.id === req.params.commentId && c.workspaceId === wsId);
+      if (!comment) return sendError(res, 404, 'COMMENT_NOT_FOUND', 'Comment not found.');
+
+      comment.replyDraft = parsed.data.replyDraft;
+      if (comment.status !== 'REPLIED') {
+        comment.status = 'DRAFT_SAVED';
+      }
+      saveState(state);
+      return res.json({ comment });
+    }
+  );
+
+  // Live comment reply: enqueues durable COMMENT_REPLY job; NEVER marks REPLIED before provider confirms providerReplyId (INT-01)
   wsRouter.post(
     '/comments/:commentId/reply',
     requirePermission('comments:moderate'),
-    (req: WorkspaceAuthRequest, res) => {
+    async (req: WorkspaceAuthRequest, res) => {
       const parsed = replyCommentSchema.safeParse(req.body);
       if (!parsed.success) {
         return sendError(res, 400, 'VALIDATION_ERROR', 'Provide reply text and explicit user confirmation.');
@@ -1054,6 +1544,10 @@ export function registerV22WorkspaceRoutes(
       if (!comment) return sendError(res, 404, 'COMMENT_NOT_FOUND', 'Comment not found.');
 
       if (comment.platform === 'tiktok') {
+        comment.status = 'UNSUPPORTED';
+        comment.replyDraft = parsed.data.replyText;
+        comment.replyErrorMessage = 'TikTok comment replies are unsupported by public creator APIs.';
+        saveState(state);
         return sendError(
           res,
           501,
@@ -1064,42 +1558,80 @@ export function registerV22WorkspaceRoutes(
 
       if (req.workspace!.isDemo) {
         comment.replyDraft = parsed.data.replyText;
-        comment.status = 'REPLIED';
-        comment.repliedAt = new Date().toISOString();
+        comment.status = 'DRAFT_SAVED';
+        comment.replyErrorMessage = null;
         saveState(state);
         return res.json({
           comment,
-          note: 'Saved inside isolated DEMO workspace only (no external social API call made).',
+          note: 'Saved as DRAFT_SAVED inside the isolated DEMO workspace only (no external social API call made).',
         });
       }
 
-      const conn = state.socialConnections.find(
-        (c) => c.workspaceId === wsId && c.platform === comment.platform && c.status === 'CONNECTED'
+      const wsConnections = state.socialConnections.filter((c) => c.workspaceId === wsId);
+      const conn = wsConnections.find((c) => c.platform === comment.platform && c.status === 'CONNECTED');
+      const cap = getPlatformIntegrationsSnapshot(wsConnections, getRequestOrigin(req)).find(
+        (p) => p.platform === comment.platform
       );
-      if (!conn) {
+      const commentsReplyCap = cap?.capabilities.find((entry) => entry.key === 'commentsRead');
+      if (!conn || !commentsReplyCap || commentsReplyCap.state !== 'supported') {
         return sendError(
           res,
           503,
           'PLATFORM_NOT_CONNECTED',
-          `Connect your official ${comment.platform} account with comment moderation permissions to post replies.`
+          commentsReplyCap?.explanation ||
+            `Connect your official ${comment.platform} account with comment moderation permissions to post replies.`
         );
       }
 
+      const candidateBg = createBackgroundJobRecord({
+        workspaceId: wsId,
+        type: 'COMMENT_REPLY',
+        platform: comment.platform,
+        entityId: comment.id,
+        idempotencyKey: `cmt_reply:${wsId}:${comment.id}:${parsed.data.replyText.slice(0, 48)}`,
+        payload: {
+          commentId: comment.id,
+          platform: comment.platform,
+          replyText: parsed.data.replyText,
+        },
+        createdBy: req.authUser!.id,
+      });
+      const { job: bgJob, deduplicated } = enqueueIdempotentJob(state.backgroundJobs, candidateBg);
+      if (!deduplicated) {
+        state.backgroundJobs.unshift(bgJob);
+      }
+
       comment.replyDraft = parsed.data.replyText;
-      comment.status = 'REPLIED';
-      comment.repliedAt = new Date().toISOString();
+      comment.status = 'QUEUED';
+      comment.replyJobId = bgJob.id;
+      comment.replyErrorMessage = null;
+
       appendAuditEvent(state, {
         workspaceId: wsId,
         actorId: req.authUser!.id,
         actorEmail: req.authUser!.email,
-        action: 'COMMENT_REPLY_RECORDED',
+        action: 'COMMENT_REPLY_QUEUED',
         entityType: 'comment',
         entityId: comment.id,
-        summary: `Recorded confirmed reply on ${comment.platform} comment.`,
-        metadata: { platform: comment.platform },
+        summary: `Queued official ${comment.platform} comment reply job (${bgJob.id}).`,
+        metadata: { platform: comment.platform, backgroundJobId: bgJob.id },
       });
       saveState(state);
-      return res.json({ comment });
+
+      if (!deduplicated) {
+        await dispatchBackgroundJob(bgJob, {
+          onLocalExecute: async (jobId) => {
+            await executeNextBackgroundJob({ targetJobId: jobId, transport: options.httpTransport });
+          },
+        });
+      }
+
+      return res.status(202).json({
+        queued: true,
+        deduplicated,
+        comment,
+        backgroundJob: bgJob,
+      });
     }
   );
 
@@ -1253,24 +1785,46 @@ export function createOAuthCallbackRouter(options: { httpTransport?: HttpTranspo
     const errorParam = String(req.query.error || '').trim();
     const pathPlatform = req.params.platform ? String(req.params.platform) : '';
 
-    const renderPopupResult = (ok: boolean, message: string, platform?: string) => {
+    const targetOrigin = (() => {
+      try {
+        return new URL(getPublicAppBaseUrl(getRequestOrigin(req))).origin;
+      } catch {
+        return getRequestOrigin(req);
+      }
+    })();
+
+    const renderPopupResult = (
+      ok: boolean,
+      message: string,
+      platform?: string,
+      statusCode?: number
+    ) => {
       const safeMsg = message.replace(/[<>&"']/g, '');
       const payloadJson = JSON.stringify({
         type: ok ? 'OAUTH_AUTH_SUCCESS' : 'OAUTH_AUTH_ERROR',
         platform: platform || pathPlatform || null,
         message: safeMsg,
       });
-      res.status(ok ? 200 : 400).setHeader('Content-Type', 'text/html; charset=utf-8').send(`<!doctype html>
+      // SEC-09 + v2.4 CSP hardening: exact origin postMessage + per-request cryptographic script nonce (zero unsafe-inline)
+      const scriptNonce = crypto.randomBytes(16).toString('base64');
+      const targetOriginJson = JSON.stringify(targetOrigin);
+      res
+        .status(statusCode ?? (ok ? 200 : 400))
+        .setHeader('Content-Security-Policy', buildContentSecurityPolicy(scriptNonce))
+        .setHeader('Cache-Control', 'no-store')
+        .setHeader('Content-Type', 'text/html; charset=utf-8')
+        .send(`<!doctype html>
 <html lang="en">
   <head><meta charset="utf-8" /><title>Creator OS — Account Authorization</title></head>
   <body style="background:#0D1015;color:#F3F5F7;font-family:system-ui,sans-serif;padding:32px;">
     <h2 style="margin:0 0 8px;">${ok ? 'Account connected' : 'Authorization could not complete'}</h2>
     <p style="color:#A0AAB7;font-size:14px;">${safeMsg}</p>
-    <script>
+    <script nonce="${scriptNonce}">
       (function () {
         var payload = ${payloadJson};
+        var targetOrigin = ${targetOriginJson};
         if (window.opener) {
-          window.opener.postMessage(payload, '*');
+          window.opener.postMessage(payload, targetOrigin);
           setTimeout(function () { window.close(); }, 350);
         } else {
           window.location.href = '/connections';
@@ -1294,10 +1848,34 @@ export function createOAuthCallbackRouter(options: { httpTransport?: HttpTranspo
       return renderPopupResult(false, 'OAuth state is invalid or already consumed (replay blocked).');
     }
 
+    const pendingPreview = db.oauthPendingStates[pendingIdx];
+
+    // Bind callback to the initiating authenticated user session to prevent login-CSRF / account-linking hijack (v2.4)
+    const cookies = parseCookies(req.headers.cookie);
+    const rawSessionCookie = cookies[SESSION_COOKIE_NAME];
+    const nowMs = Date.now();
+    const activeSession = rawSessionCookie
+      ? db.sessions.find(
+          (s) =>
+            s.tokenHash === hashSessionToken(rawSessionCookie) &&
+            !s.revokedAt &&
+            new Date(s.expiresAt).getTime() > nowMs
+        )
+      : null;
+
+    if (!activeSession || activeSession.userId !== pendingPreview.userId) {
+      return renderPopupResult(
+        false,
+        'OAuth callback rejected: active authenticated session does not match the user who initiated authorization.',
+        pendingPreview.platform,
+        403
+      );
+    }
+
     const [pending] = db.oauthPendingStates.splice(pendingIdx, 1);
     saveState(db);
 
-    if (new Date(pending.expiresAt).getTime() < Date.now()) {
+    if (new Date(pending.expiresAt).getTime() < nowMs) {
       return renderPopupResult(false, 'OAuth authorization session expired. Start again from Connected Accounts.', pending.platform);
     }
 
