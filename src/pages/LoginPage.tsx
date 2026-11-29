@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { ArrowRight, CheckCircle2, Lock, ShieldCheck } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
-import { ApiError } from '../lib/api';
+import { ApiError, buildApiUrl } from '../lib/api';
 
 interface AuthConfig {
   registrationEnabled: boolean;
@@ -29,7 +29,7 @@ export function LoginPage() {
 
   useEffect(() => {
     let active = true;
-    fetch('/api/v1/auth/config', { credentials: 'same-origin' })
+    fetch(buildApiUrl('/api/v1/auth/config'), { credentials: 'include' })
       .then((res) => (res.ok ? res.json() : null))
       .then((data: AuthConfig | null) => {
         if (!active || !data) return;

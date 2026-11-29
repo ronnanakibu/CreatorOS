@@ -7,11 +7,11 @@ Creator OS is **manual-first**: all core editorial, asset, metadata, ZIP handoff
 ## 1. Registered OAuth Callback URIs
 Configure these exact redirect URIs in Google Cloud Console, Meta for Developers, and TikTok for Developers:
 
-| Platform | Development (`ais-dev`) | Shared / Preview (`ais-pre`) |
+| Platform | Production Split-Deployment (`OAUTH_CALLBACK_BASE_URL` / `API_URL`) | Local Development |
 | :--- | :--- | :--- |
-| **YouTube Shorts** | `https://ais-dev-5f3dp7l43cxmfdjsls344t-538465159956.asia-southeast1.run.app/auth/callback/youtube` | `https://ais-pre-5f3dp7l43cxmfdjsls344t-538465159956.asia-southeast1.run.app/auth/callback/youtube` |
-| **Instagram Reels** | `https://ais-dev-5f3dp7l43cxmfdjsls344t-538465159956.asia-southeast1.run.app/auth/callback/instagram` | `https://ais-pre-5f3dp7l43cxmfdjsls344t-538465159956.asia-southeast1.run.app/auth/callback/instagram` |
-| **TikTok** | `https://ais-dev-5f3dp7l43cxmfdjsls344t-538465159956.asia-southeast1.run.app/auth/callback/tiktok` | `https://ais-pre-5f3dp7l43cxmfdjsls344t-538465159956.asia-southeast1.run.app/auth/callback/tiktok` |
+| **YouTube Shorts** | `https://creator-api.ronnproject.my.id/auth/callback/youtube` | `http://localhost:3000/auth/callback/youtube` |
+| **Instagram Reels** | `https://creator-api.ronnproject.my.id/auth/callback/instagram` | `http://localhost:3000/auth/callback/instagram` |
+| **TikTok** | `https://creator-api.ronnproject.my.id/auth/callback/tiktok` | `http://localhost:3000/auth/callback/tiktok` |
 
 ---
 

@@ -111,8 +111,11 @@ export class LocalPrivateObjectStorage implements ObjectStorageAdapter {
       params.disposition,
       ttl
     );
+    const rawApiBase = process.env.API_URL?.trim();
+    const apiBase =
+      rawApiBase && /^https?:\/\//i.test(rawApiBase) ? rawApiBase.replace(/\/+$/, '') : '';
     return {
-      url: `/api/v1/assets/stream?token=${encodeURIComponent(token)}`,
+      url: `${apiBase}/api/v1/assets/stream?token=${encodeURIComponent(token)}`,
       expiresInSec: ttl,
       driver: 'local',
     };

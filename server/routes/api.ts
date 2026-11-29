@@ -2351,8 +2351,11 @@ export function createApiRouter(options: { httpTransport?: HttpTransport } = {})
     if (!asset) return sendError(res, 404, 'ASSET_NOT_FOUND', 'Asset not found.');
     const disposition = req.query.download === '1' ? 'attachment' : 'inline';
     const token = createAssetAccessToken(asset.id, wsId, req.authUser!.id, disposition, 300);
+    const rawApiBase = process.env.API_URL?.trim();
+    const apiBase =
+      rawApiBase && /^https?:\/\//i.test(rawApiBase) ? rawApiBase.replace(/\/+$/, '') : '';
     return res.json({
-      url: `/api/v1/assets/stream?token=${encodeURIComponent(token)}`,
+      url: `${apiBase}/api/v1/assets/stream?token=${encodeURIComponent(token)}`,
       expiresInSeconds: 300,
     });
   });

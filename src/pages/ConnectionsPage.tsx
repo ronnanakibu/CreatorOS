@@ -16,7 +16,7 @@ import type {
 } from '../../shared/domain';
 import { AppShell } from '../components/AppShell';
 import { useAuth } from '../context/AuthContext';
-import { apiRequest, ApiError } from '../lib/api';
+import { apiRequest, ApiError, getApiOrigin } from '../lib/api';
 
 interface IntegrationsPayload {
   platforms: PlatformIntegrationSnapshot[];
@@ -51,10 +51,11 @@ export function ConnectionsPage() {
 
   const oauthPopupRef = useRef<Window | null>(null);
 
-  // Listen for OAuth popup completion strictly from exact app origin + opened popup window (SEC-09)
+  // Listen for OAuth popup completion strictly from exact API origin + opened popup window (SEC-09)
   useEffect(() => {
+    const expectedOrigin = getApiOrigin();
     const onMessage = (event: MessageEvent) => {
-      if (event.origin !== window.location.origin) return;
+      if (event.origin !== expectedOrigin) return;
       if (oauthPopupRef.current && event.source !== oauthPopupRef.current) return;
       if (event.data?.type === 'OAUTH_AUTH_SUCCESS') {
         oauthPopupRef.current = null;

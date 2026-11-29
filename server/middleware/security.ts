@@ -267,6 +267,15 @@ export function buildContentSecurityPolicy(scriptNonce?: string): string {
 
   // Production SPA has zero inline scripts; OAuth callback uses a per-request cryptographic nonce.
   const scriptSrc = scriptNonce ? `script-src 'self' 'nonce-${scriptNonce}'` : "script-src 'self'";
+  let apiOriginExtra = '';
+  const rawApiUrl = process.env.API_URL?.trim();
+  if (rawApiUrl) {
+    try {
+      apiOriginExtra = ` ${new URL(rawApiUrl).origin}`;
+    } catch {
+      // ignore malformed API_URL here; validated at startup
+    }
+  }
 
   return [
     "default-src 'self'",
@@ -274,8 +283,8 @@ export function buildContentSecurityPolicy(scriptNonce?: string): string {
     "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
     "font-src 'self' https://fonts.gstatic.com data:",
     "img-src 'self' data: blob: https:",
-    "media-src 'self' blob:",
-    "connect-src 'self'",
+    `media-src 'self' blob:${apiOriginExtra}`,
+    `connect-src 'self'${apiOriginExtra}`,
     "object-src 'none'",
     "base-uri 'self'",
     "form-action 'self'",
@@ -294,7 +303,7 @@ export function securityHeadersMiddleware(req: Request, res: Response, next: Nex
   }
 
   if (process.env.NODE_ENV === 'production' && isHttpsRequest(req)) {
-    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000');
   }
   next();
 }
@@ -316,6 +325,10 @@ export function corsAllowlistMiddleware(req: Request, res: Response, next: NextF
     res.setHeader(
       'Access-Control-Allow-Headers',
       'Content-Type, Authorization, X-CSRF-Token, Idempotency-Key'
+    );
+    res.setHeader(
+      'Access-Control-Expose-Headers',
+      'Content-Disposition, Content-Length, Content-Range, Accept-Ranges'
     );
   } else {
     res.setHeader('Vary', 'Origin');

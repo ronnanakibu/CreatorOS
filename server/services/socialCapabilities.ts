@@ -34,8 +34,20 @@ export function getPublicAppBaseUrl(requestOrigin?: string): string {
   return `http://localhost:${process.env.PORT || 3000}`;
 }
 
+export function getOAuthCallbackBaseUrl(requestOrigin?: string): string {
+  const cbBase = process.env.OAUTH_CALLBACK_BASE_URL?.trim();
+  if (cbBase && /^https?:\/\//i.test(cbBase)) {
+    return cbBase.replace(/\/+$/, '');
+  }
+  const apiBase = process.env.API_URL?.trim();
+  if (apiBase && /^https?:\/\//i.test(apiBase)) {
+    return apiBase.replace(/\/+$/, '');
+  }
+  return getPublicAppBaseUrl(requestOrigin);
+}
+
 export function getPlatformOAuthCallbackUrl(platform: PlatformKey, requestOrigin?: string): string {
-  return `${getPublicAppBaseUrl(requestOrigin)}/auth/callback/${platform}`;
+  return `${getOAuthCallbackBaseUrl(requestOrigin)}/auth/callback/${platform}`;
 }
 
 export function isPlatformServerConfigured(platform: PlatformKey): boolean {

@@ -17,6 +17,48 @@ export class ApiError extends Error {
 let memoryAccessToken: string | null = null;
 let memoryCsrfToken: string | null = null;
 
+function readViteApiBaseUrl(): string {
+  try {
+    const env = (import.meta as { env?: Record<string, string | undefined> }).env;
+    return env?.VITE_API_BASE_URL || '';
+  } catch {
+    return '';
+  }
+}
+
+export function getApiBaseUrl(baseOverride?: string): string {
+  const raw = (baseOverride !== undefined ? baseOverride : readViteApiBaseUrl()).trim();
+  if (!raw) return '';
+  return raw.replace(/\/+$/, '');
+}
+
+export function getApiOrigin(baseOverride?: string): string {
+  const base = getApiBaseUrl(baseOverride);
+  if (base) {
+    return new URL(base).origin;
+  }
+  return typeof window !== 'undefined' ? window.location.origin : '';
+}
+
+export function buildApiUrl(path: string, baseOverride?: string): string {
+  const base = getApiBaseUrl(baseOverride);
+  const normalizedPath = path.startsWith('/') ? path : `/${path}`;
+  const apiPath =
+    normalizedPath === '/api/v1' || normalizedPath.startsWith('/api/v1/')
+      ? normalizedPath
+      : `/api/v1${normalizedPath}`;
+  return base ? `${base}${apiPath}` : apiPath;
+}
+
+export function resolveApiUrl(urlOrPath: string, baseOverride?: string): string {
+  if (/^https?:\/\//i.test(urlOrPath)) {
+    return urlOrPath;
+  }
+  const base = getApiBaseUrl(baseOverride);
+  const normalized = urlOrPath.startsWith('/') ? urlOrPath : `/${urlOrPath}`;
+  return base ? `${base}${normalized}` : normalized;
+}
+
 export function setAccessToken(token: string | null): void {
   memoryAccessToken = token;
 }
@@ -74,7 +116,7 @@ export async function apiRequest<T>(
     headers['Content-Type'] = 'application/json';
   }
 
-  const res = await fetch(`/api/v1${path}`, {
+  const res = await fetch(buildApiUrl(path), {
     method,
     credentials: 'include',
     headers,
@@ -102,7 +144,7 @@ export function uploadAssetWithProgress<T>(
 ): Promise<T> {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
-    xhr.open('POST', `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/assets/upload`);
+    xhr.open('POST', buildApiUrl(`/workspaces/${encodeURIComponent(workspaceId)}/assets/upload`));
     xhr.withCredentials = true;
     const csrfToken = getCsrfToken();
     if (csrfToken) {
@@ -159,7 +201,7 @@ export async function downloadAuthenticatedBlob(
   if (memoryAccessToken) {
     headers.Authorization = `Bearer ${memoryAccessToken}`;
   }
-  const res = await fetch(`/api/v1${path}`, {
+  const res = await fetch(buildApiUrl(path), {
     credentials: 'include',
     headers,
   });

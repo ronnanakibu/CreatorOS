@@ -1808,6 +1808,7 @@ export function createOAuthCallbackRouter(options: { httpTransport?: HttpTranspo
       // SEC-09 + v2.4 CSP hardening: exact origin postMessage + per-request cryptographic script nonce (zero unsafe-inline)
       const scriptNonce = crypto.randomBytes(16).toString('base64');
       const targetOriginJson = JSON.stringify(targetOrigin);
+      const fallbackUrlJson = JSON.stringify(`${targetOrigin}/connections`);
       res
         .status(statusCode ?? (ok ? 200 : 400))
         .setHeader('Content-Security-Policy', buildContentSecurityPolicy(scriptNonce))
@@ -1823,11 +1824,12 @@ export function createOAuthCallbackRouter(options: { httpTransport?: HttpTranspo
       (function () {
         var payload = ${payloadJson};
         var targetOrigin = ${targetOriginJson};
+        var fallbackUrl = ${fallbackUrlJson};
         if (window.opener) {
           window.opener.postMessage(payload, targetOrigin);
           setTimeout(function () { window.close(); }, 350);
         } else {
-          window.location.href = '/connections';
+          window.location.href = fallbackUrl;
         }
       })();
     </script>

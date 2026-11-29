@@ -44,6 +44,12 @@ jobs:
       - name: Verify production Docker image builds cleanly
         run: docker build -t creator-os:ci .
 
+      - name: Verify backend-only Dockerfile.api image builds without frontend dist/
+        run: |
+          docker build -f Dockerfile.api -t creator-os:api-ci .
+          docker run --rm creator-os:api-ci sh -c 'test ! -d /app/dist && test ! -d /app/src && [ "$(id -u)" = "1001" ] && test -f /app/scripts/bootstrap-owner.ts && test -f /app/scripts/backup.ts && test -f /app/scripts/restore.ts'
+          echo "Dockerfile.api verified: no dist/ or src/, UID=1001, CLI scripts present."
+
       - name: Verify Docker runtime, non-root UID/GID, health, persistence & SIGTERM shutdown
         run: |
           set -euo pipefail
@@ -174,9 +180,11 @@ jobs:
         run: |
           set -euo pipefail
           PROJ="creator_os_ci_${GITHUB_RUN_ID}"
-          COMPOSE_VOL="creator_os_compose_ci_vol_${GITHUB_RUN_ID}"
+          COMPOSE_DATA_DIR="/tmp/ci-compose-data-${GITHUB_RUN_ID}"
           OVERRIDE_FILE="/tmp/compose.ci-override.${GITHUB_RUN_ID}.yaml"
-          trap 'docker compose -p "$PROJ" -f compose.prod.yaml -f "$OVERRIDE_FILE" down -v --remove-orphans 2>/dev/null || true; rm -f .env.production "$OVERRIDE_FILE" /tmp/compose-resolved.yaml /tmp/compose-hz.json /tmp/compose-rz.json' EXIT
+          mkdir -p "$COMPOSE_DATA_DIR"
+          chmod 777 "$COMPOSE_DATA_DIR"
+          trap 'CREATOR_OS_DATA_DIR="$COMPOSE_DATA_DIR" docker compose -p "$PROJ" -f compose.prod.yaml -f "$OVERRIDE_FILE" down -v --remove-orphans 2>/dev/null || true; rm -rf .env.production "$OVERRIDE_FILE" "$COMPOSE_DATA_DIR" /tmp/compose-resolved.yaml /tmp/compose-hz.json /tmp/compose-rz.json' EXIT
 
           cp .env.production.example .env.production
           SESSION_SEC="$(openssl rand -hex 32)"
@@ -193,7 +201,7 @@ jobs:
           grep -q 'host_ip: 127.0.0.1' /tmp/compose-resolved.yaml
           grep -q 'published: "8080"' /tmp/compose-resolved.yaml
           grep -q 'target: 8080' /tmp/compose-resolved.yaml
-          grep -q 'name: creator_os_data' /tmp/compose-resolved.yaml
+          grep -q '/srv/creator-os/data' /tmp/compose-resolved.yaml
           grep -q 'stop_grace_period: 30s' /tmp/compose-resolved.yaml
           grep -q 'no-new-privileges:true' /tmp/compose-resolved.yaml
           grep -q 'REGISTRATION_MODE: disabled' /tmp/compose-resolved.yaml
@@ -203,16 +211,13 @@ jobs:
           cat > "$OVERRIDE_FILE" <<EOF
           services:
             creator-os:
-              image: creator-os:ci
+              image: creator-os:api-ci
               build: !reset null
               container_name: creator-os-compose-ci-${GITHUB_RUN_ID}
-          volumes:
-            creator_os_data:
-              name: ${COMPOSE_VOL}
           EOF
 
-          docker compose -p "$PROJ" -f compose.prod.yaml -f "$OVERRIDE_FILE" up -d
-          CID="$(docker compose -p "$PROJ" -f compose.prod.yaml -f "$OVERRIDE_FILE" ps -q creator-os)"
+          CREATOR_OS_DATA_DIR="$COMPOSE_DATA_DIR" docker compose -p "$PROJ" -f compose.prod.yaml -f "$OVERRIDE_FILE" up -d
+          CID="$(CREATOR_OS_DATA_DIR="$COMPOSE_DATA_DIR" docker compose -p "$PROJ" -f compose.prod.yaml -f "$OVERRIDE_FILE" ps -q creator-os)"
 
           COMPOSE_HEALTH="starting"
           for i in $(seq 1 35); do
@@ -241,16 +246,16 @@ jobs:
           [ "$C_UID" = "1001" ]
           [ "$C_GID" = "1001" ]
 
-          MOUNT_SRC="$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/app/.data"}}{{.Name}}{{end}}{{end}}' "$CID")"
-          echo "Compose mounted volume at /app/.data: $MOUNT_SRC"
-          [ "$MOUNT_SRC" = "$COMPOSE_VOL" ]
+          MOUNT_SRC="$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/app/.data"}}{{.Source}}{{end}}{{end}}' "$CID")"
+          echo "Compose mounted path at /app/.data: $MOUNT_SRC"
+          [ "$MOUNT_SRC" = "$COMPOSE_DATA_DIR" ]
 
-          docker compose -p "$PROJ" -f compose.prod.yaml -f "$OVERRIDE_FILE" stop -t 30
+          CREATOR_OS_DATA_DIR="$COMPOSE_DATA_DIR" docker compose -p "$PROJ" -f compose.prod.yaml -f "$OVERRIDE_FILE" stop -t 30
           STOP_CODE="$(docker inspect --format '{{.State.ExitCode}}' "$CID")"
           echo "Compose graceful stop exitCode=${STOP_CODE}"
           [ "$STOP_CODE" = "0" ]
 
-          docker compose -p "$PROJ" -f compose.prod.yaml -f "$OVERRIDE_FILE" down -v --remove-orphans
+          CREATOR_OS_DATA_DIR="$COMPOSE_DATA_DIR" docker compose -p "$PROJ" -f compose.prod.yaml -f "$OVERRIDE_FILE" down -v --remove-orphans
 
       - name: Verify Docker backup and restore smoke test (disposable volume)
         run: |

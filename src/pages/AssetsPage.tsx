@@ -17,7 +17,7 @@ import {
 import type { Asset, AssetType, ContentProject, PlatformKey } from '../../shared/domain';
 import { AppShell } from '../components/AppShell';
 import { useAuth } from '../context/AuthContext';
-import { apiRequest, ApiError, uploadAssetWithProgress } from '../lib/api';
+import { apiRequest, ApiError, resolveApiUrl, uploadAssetWithProgress } from '../lib/api';
 
 type AssetRow = Asset & { projectTitle: string | null };
 
@@ -181,7 +181,7 @@ export function AssetsPage() {
       const res = await apiRequest<{ url: string }>(
         `/workspaces/${activeWorkspace.id}/assets/${asset.id}/access-url`
       );
-      setPreviewAsset({ asset, url: res.url });
+      setPreviewAsset({ asset, url: resolveApiUrl(res.url) });
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Could not authorize asset preview.');
     }
@@ -195,7 +195,7 @@ export function AssetsPage() {
         `/workspaces/${activeWorkspace.id}/assets/${asset.id}/access-url?download=1`
       );
       const a = document.createElement('a');
-      a.href = res.url;
+      a.href = resolveApiUrl(res.url);
       a.download = asset.originalName;
       document.body.appendChild(a);
       a.click();
