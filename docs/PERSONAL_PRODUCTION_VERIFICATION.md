@@ -63,15 +63,22 @@ Tested with both `./node_modules/.bin/tsx server.ts` and `bun run server.ts` (ma
 
 ### 3.4 Docker & CI Verification Status
 
-| Check | Status | Notes |
+> **Health Probe Distinction:**
+> - **Liveness (`/health`, alias `/healthz`):** Configured in `Dockerfile` `HEALTHCHECK`; verifies the HTTP server process is alive.
+> - **Readiness (`/ready`, alias `/readyz`):** Configured in `compose.prod.yaml` `healthcheck`; verifies JSON persistence, local object storage, and the local background worker loop are ready.
+
+| Check | Status | Notes / Observed Evidence |
 | --- | :---: | --- |
-| `Dockerfile` non-root user (`1001:1001`) portable remediation | **PASS (CI VERIFIED)** | Replaced Debian-missing `addgroup`/`adduser` with portable `groupadd`/`useradd` (with `addgroup`/`adduser` fallback), `/app/.data` & `/app/.data/storage` ownership `1001:1001`, and `USER 1001:1001`. Built cleanly in GitHub Actions (`docker build -t creator-os:ci .`, run `46218455356`). |
+| `Dockerfile` non-root user (`1001:1001`) portable remediation | **PASS** | Replaced Debian-missing `addgroup`/`adduser` with portable `groupadd`/`useradd` (with `addgroup`/`adduser` fallback), `/app/.data` & `/app/.data/storage` ownership `1001:1001`, and `USER 1001:1001`. |
 | `.env.production.example` + `.gitignore` + `.dockerignore` | **PASS** | Template created with all v2.4 production variables and placeholder secrets; `.gitignore` unignores `!.env.production.example`; `.dockerignore` permits template while excluding `.env` / `.env.*`; `validateProductionConfig()` returned `{"valid":true,"errors":[],"warnings":[]}`. |
-| `compose.prod.yaml` & docs port alignment (`127.0.0.1:8080:8080`) | **PASS** | Aligned `compose.prod.yaml` host port binding to `127.0.0.1:8080:8080`, added `stop_grace_period: 30s`, and aligned `README.md` + `docs/PERSONAL_PRODUCTION_DEPLOYMENT.md` (including Windows PowerShell Docker Desktop guide). |
-| GitHub Actions CI (`Creator OS CI`, PR #1) | **PASS** | Run <https://github.com/ronnanakibu/CreatorOS/actions/runs/46218455356> (`f62ddcea5df4133c70da1c84297f2d65e60ea701`) passed all steps: `bun install --frozen-lockfile`, `typecheck`, `lint`, `npm test` (including Linux symlink test), `npm run build`, `bun audit`, and `docker build -t creator-os:ci .`. |
+| `compose.prod.yaml` config & port alignment (`127.0.0.1:8080:8080`) | **PASS** | Verified in CI run `46230436753` (`compose.prod.yaml config` with ephemeral `.env.production`): `127.0.0.1:8080:8080`, named volume `creator_os_data`, `stop_grace_period: 30s`, `no-new-privileges:true`, `REGISTRATION_MODE: disabled`, `DEMO_ACCESS_ENABLED: "false"`. |
+| GitHub Actions CI (`Creator OS CI`, PR #1) | **PASS** | Run <https://github.com/ronnanakibu/CreatorOS/actions/runs/46230436753> (Job <https://github.com/ronnanakibu/CreatorOS/actions/runs/46230436753/job/141244813945>) passed all steps: `bun install --frozen-lockfile`, `typecheck`, `lint`, `npm test` (including Linux symlink test), `npm run build`, `bun audit`, `docker build -t creator-os:ci .`, runtime smoke test, and `compose.prod.yaml config`. |
+| CI Docker runtime: non-root, `/healthz`, `/readyz`, `/api/v1/auth/config`, `/app/.data` write | **PASS** | Observed in CI job `141244813945`: `Docker health status: healthy`, `Container runtime UID:GID = 1001:1001`, `/healthz HTTP 200`, `/readyz HTTP 200` (`ready=true, persistence=json, workerRunning=true`), `auth/config` (`{"registrationEnabled":false,"demoEnabled":false,"deploymentMode":"PERSONAL_SINGLE_INSTANCE"}`), `drwxr-xr-x 3 appuser appgroup /app/.data`, zero permission errors. |
+| CI Docker volume persistence & graceful `SIGTERM` shutdown | **PASS** | Observed in CI job `141244813945`: `Graceful SIGTERM stop elapsed=0s, exitCode=0` with `server_shutting_down` & `server_shutdown_complete` logged; container recreated on same disposable volume with marker intact (`Volume persistence and stale-lock-free restart verified.`). |
+| Docker container backup/restore smoke test | **NOT_RUN** | Not executed inside Docker in CI (CLI `scripts/backup.sh` & `scripts/restore.sh` were verified separately on host in Section 3.1). |
 | Local Windows `bun install --frozen-lockfile` & `bun audit` | **PASS** | Bun `1.4.4`: `12 packages installed [8.53s]`, `No vulnerabilities found (checked 347 packages) [368.00ms]`. |
 | Local Windows `npm test` symlink escape subtest | **BLOCKED** | `server/v24.personalProduction.test.ts` subtest `blocks symlink escape in private storage` verified `EPERM` and marked `ENVIRONMENT_BLOCKED` on unprivileged Windows (`28` passed, `0` failed, `1` skipped). |
-| Local Windows `docker build -t creator-os:2.4-personal .`, `docker compose -f compose.prod.yaml config` & live container runtime | **NOT_RUN** | `docker` CLI / Docker Desktop is not installed on this Windows verification host (`DOCKER_FOUND=False`). Owner must run `docker build`, `docker compose config`, and `docker compose -f compose.prod.yaml up -d --build` on their target Docker Desktop host and verify non-root UID/GID, `/healthz`, `/readyz`, persistence, and `SIGTERM` before going live. |
+| Local Windows `docker build`, `docker compose config` & live container runtime | **NOT_RUN** | `docker` CLI / Docker Desktop is not installed on this Windows verification host (`DOCKER_FOUND=False`). Owner should run `docker compose -f compose.prod.yaml up -d --build` on their target Docker Desktop host before going live. |
 
 ---
 
