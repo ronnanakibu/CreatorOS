@@ -22,7 +22,13 @@ function jsonResponse(body: unknown, status = 200): HttpResponseLike {
 }
 
 function withMetaEnv<T>(fn: () => Promise<T>, overrides: Record<string, string | undefined> = {}): Promise<T> {
-  const keys = ['META_APP_ID', 'META_APP_SECRET', 'META_GRAPH_API_VERSION', 'META_APP_AUDITED'];
+  const keys = [
+    'META_APP_ID',
+    'META_APP_SECRET',
+    'META_GRAPH_API_VERSION',
+    'META_APP_AUDITED',
+    'META_FACEBOOK_PAGE_ID',
+  ];
   const prev: Record<string, string | undefined> = {};
   for (const k of keys) prev[k] = process.env[k];
 
@@ -33,6 +39,11 @@ function withMetaEnv<T>(fn: () => Promise<T>, overrides: Record<string, string |
     process.env.META_APP_AUDITED = overrides.META_APP_AUDITED;
   } else {
     delete process.env.META_APP_AUDITED;
+  }
+  if (overrides.META_FACEBOOK_PAGE_ID !== undefined) {
+    process.env.META_FACEBOOK_PAGE_ID = overrides.META_FACEBOOK_PAGE_ID;
+  } else {
+    delete process.env.META_FACEBOOK_PAGE_ID;
   }
 
   return fn().finally(() => {
@@ -682,5 +693,266 @@ test('Instagram OAuth respects META_APP_AUDITED=true and capability registry rej
       }
     },
     { META_APP_AUDITED: 'true' }
+  );
+});
+
+test('Direct Page fallback discovers @halo.nalartekno when /me/accounts returns empty and preserves Facebook User Access Token', async () => {
+  await withMetaEnv(
+    async () => {
+      const requestedUrls: string[] = [];
+      const transport: HttpTransport = async (url) => {
+        requestedUrls.push(url);
+        if (url.includes('/oauth/access_token')) {
+          return jsonResponse({ access_token: 'fb_user_access_token_keep_me', expires_in: 5184000 });
+        }
+        if (url.includes('/me/permissions')) {
+          return jsonResponse({
+            data: [
+              { permission: 'pages_show_list', status: 'granted' },
+              { permission: 'pages_read_engagement', status: 'granted' },
+              { permission: 'instagram_basic', status: 'granted' },
+              { permission: 'instagram_content_publish', status: 'granted' },
+              { permission: 'instagram_manage_insights', status: 'granted' },
+              { permission: 'instagram_manage_comments', status: 'granted' },
+            ],
+          });
+        }
+        if (url.includes('/me/accounts')) {
+          return jsonResponse({ data: [] });
+        }
+        if (url.includes('/1391897167350148?')) {
+          const parsedUrl = new URL(url);
+          const fields = parsedUrl.searchParams.get('fields') || '';
+          assert.equal(fields.includes('access_token'), false, 'Must not request Page access_token in fields');
+          return jsonResponse({
+            id: '1391897167350148',
+            name: 'Nalar Tekno',
+            access_token: 'page_token_must_not_replace_user_token',
+            instagram_business_account: {
+              id: '17841457160450099',
+              username: 'halo.nalartekno',
+              name: 'Nalar Tekno',
+            },
+            connected_instagram_account: {
+              id: '17841457160450099',
+              username: 'halo.nalartekno',
+              name: 'Nalar Tekno',
+            },
+          });
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      };
+
+      const result = await exchangeOAuthCode(
+        {
+          platform: 'instagram',
+          code: 'oauth_code_direct',
+          codeVerifier: 'v',
+          redirectUri: 'https://studio.ronnproject.my.id/auth/callback/instagram',
+        },
+        transport
+      );
+
+      assert.equal(result.accountId, '17841457160450099');
+      assert.equal(result.accountHandle, '@halo.nalartekno');
+      assert.equal(result.accountType, 'PROFESSIONAL');
+      assert.equal(result.accessToken, 'fb_user_access_token_keep_me');
+      assert.ok(requestedUrls.some((u) => u.includes('/v22.0/me/accounts')));
+      assert.ok(requestedUrls.some((u) => u.includes('/v22.0/1391897167350148?')));
+    },
+    { META_FACEBOOK_PAGE_ID: '1391897167350148' }
+  );
+});
+
+test('Direct Page fallback handles mismatch, unlinked, connected-only, permission, 400, 404, 429, timeout, and invalid Page ID', async () => {
+  // 1. Invalid non-numeric META_FACEBOOK_PAGE_ID
+  await withMetaEnv(
+    async () => {
+      await assert.rejects(
+        () =>
+          exchangeOAuthCode(
+            {
+              platform: 'instagram',
+              code: 'c',
+              codeVerifier: 'v',
+              redirectUri: 'https://studio.ronnproject.my.id/auth/callback/instagram',
+            },
+            async (url) => {
+              if (url.includes('/oauth/access_token')) return jsonResponse({ access_token: 'user_tok' });
+              return jsonResponse({
+                data: [
+                  { permission: 'pages_show_list', status: 'granted' },
+                  { permission: 'instagram_basic', status: 'granted' },
+                ],
+              });
+            }
+          ),
+        (err: unknown) => err instanceof SocialAdapterError && err.code === 'META_INVALID_PAGE_ID'
+      );
+    },
+    { META_FACEBOOK_PAGE_ID: 'not-numeric-page-id' }
+  );
+
+  await withMetaEnv(
+    async () => {
+      const baseTransport = (directHandler: () => Promise<ReturnType<typeof jsonResponse>>): HttpTransport => async (url) => {
+        if (url.includes('/oauth/access_token')) return jsonResponse({ access_token: 'user_tok' });
+        if (url.includes('/me/permissions')) {
+          return jsonResponse({
+            data: [
+              { permission: 'pages_show_list', status: 'granted' },
+              { permission: 'instagram_basic', status: 'granted' },
+            ],
+          });
+        }
+        if (url.includes('/me/accounts')) return jsonResponse({ data: [] });
+        if (url.includes('/1391897167350148?')) return directHandler();
+        throw new Error(`Unexpected URL: ${url}`);
+      };
+
+      // 2. Page ID mismatch
+      await assert.rejects(
+        () =>
+          exchangeOAuthCode(
+            {
+              platform: 'instagram',
+              code: 'c',
+              codeVerifier: 'v',
+              redirectUri: 'https://studio.ronnproject.my.id/auth/callback/instagram',
+            },
+            baseTransport(async () =>
+              jsonResponse({
+                id: '9999999999999999',
+                name: 'Wrong Page',
+                instagram_business_account: { id: 'ig_1', username: 'wrong' },
+              })
+            )
+          ),
+        (err: unknown) => err instanceof SocialAdapterError && err.code === 'INSTAGRAM_PAGE_ID_MISMATCH'
+      );
+
+      // 3. Valid Page with no Instagram relationship
+      await assert.rejects(
+        () =>
+          exchangeOAuthCode(
+            {
+              platform: 'instagram',
+              code: 'c',
+              codeVerifier: 'v',
+              redirectUri: 'https://studio.ronnproject.my.id/auth/callback/instagram',
+            },
+            baseTransport(async () => jsonResponse({ id: '1391897167350148', name: 'Nalar Tekno' }))
+          ),
+        (err: unknown) => err instanceof SocialAdapterError && err.code === 'INSTAGRAM_ACCOUNT_NOT_LINKED'
+      );
+
+      // 4. Direct Page returns only connected_instagram_account
+      await assert.rejects(
+        () =>
+          exchangeOAuthCode(
+            {
+              platform: 'instagram',
+              code: 'c',
+              codeVerifier: 'v',
+              redirectUri: 'https://studio.ronnproject.my.id/auth/callback/instagram',
+            },
+            baseTransport(async () =>
+              jsonResponse({
+                id: '1391897167350148',
+                name: 'Nalar Tekno',
+                connected_instagram_account: { id: '17841457160450099', username: 'halo.nalartekno' },
+              })
+            )
+          ),
+        (err: unknown) =>
+          err instanceof SocialAdapterError &&
+          err.code === 'INSTAGRAM_ACCOUNT_NOT_LINKED' &&
+          /connected_instagram_account/.test(err.message)
+      );
+
+      // 5. Permission failure (403)
+      await assert.rejects(
+        () =>
+          exchangeOAuthCode(
+            {
+              platform: 'instagram',
+              code: 'c',
+              codeVerifier: 'v',
+              redirectUri: 'https://studio.ronnproject.my.id/auth/callback/instagram',
+            },
+            baseTransport(async () => jsonResponse({ error: { message: 'Missing page permission', code: 10 } }, 403))
+          ),
+        (err: unknown) => err instanceof SocialAdapterError && err.code === 'META_PAGE_ACCESS_DENIED'
+      );
+
+      // 6. Not found (404 / #803)
+      await assert.rejects(
+        () =>
+          exchangeOAuthCode(
+            {
+              platform: 'instagram',
+              code: 'c',
+              codeVerifier: 'v',
+              redirectUri: 'https://studio.ronnproject.my.id/auth/callback/instagram',
+            },
+            baseTransport(async () =>
+              jsonResponse({ error: { message: '(#803) Some of the aliases you requested do not exist', code: 803 } }, 404)
+            )
+          ),
+        (err: unknown) => err instanceof SocialAdapterError && err.code === 'META_PAGE_NOT_FOUND'
+      );
+
+      // 7. Graph API HTTP 400
+      await assert.rejects(
+        () =>
+          exchangeOAuthCode(
+            {
+              platform: 'instagram',
+              code: 'c',
+              codeVerifier: 'v',
+              redirectUri: 'https://studio.ronnproject.my.id/auth/callback/instagram',
+            },
+            baseTransport(async () =>
+              jsonResponse({ error: { message: 'Invalid field', code: 100 } }, 400)
+            )
+          ),
+        (err: unknown) => err instanceof SocialAdapterError && err.statusCode === 400
+      );
+
+      // 8. Graph API HTTP 429
+      await assert.rejects(
+        () =>
+          exchangeOAuthCode(
+            {
+              platform: 'instagram',
+              code: 'c',
+              codeVerifier: 'v',
+              redirectUri: 'https://studio.ronnproject.my.id/auth/callback/instagram',
+            },
+            baseTransport(async () => jsonResponse({ error: { message: 'Rate limit', code: 4 } }, 429))
+          ),
+        (err: unknown) => err instanceof SocialAdapterError && err.code === 'META_RATE_LIMITED' && err.retryable
+      );
+
+      // 9. Graph API timeout
+      await assert.rejects(
+        () =>
+          exchangeOAuthCode(
+            {
+              platform: 'instagram',
+              code: 'c',
+              codeVerifier: 'v',
+              redirectUri: 'https://studio.ronnproject.my.id/auth/callback/instagram',
+            },
+            baseTransport(async () => {
+              const abortErr = new Error('The operation was aborted');
+              abortErr.name = 'AbortError';
+              throw abortErr;
+            })
+          ),
+        (err: unknown) => err instanceof SocialAdapterError && err.code === 'META_GRAPH_TIMEOUT' && err.retryable
+      );
+    },
+    { META_FACEBOOK_PAGE_ID: '1391897167350148' }
   );
 });

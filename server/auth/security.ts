@@ -144,6 +144,12 @@ export function validateProductionConfig(
     errors.push(`META_GRAPH_API_VERSION="${metaVersion}" is invalid. Expected format like "v22.0".`);
   }
 
+  // Validate META_FACEBOOK_PAGE_ID whenever configured (numeric Page ID only, never a token)
+  const metaPageId = env.META_FACEBOOK_PAGE_ID?.trim();
+  if (metaPageId && !/^\d+$/.test(metaPageId)) {
+    errors.push('META_FACEBOOK_PAGE_ID must be a numeric Facebook Page ID.');
+  }
+
   // Validate SESSION_COOKIE_SAMESITE whenever configured
   const sameSite = env.SESSION_COOKIE_SAMESITE?.trim().toLowerCase();
   if (sameSite && !['lax', 'strict', 'none'].includes(sameSite)) {

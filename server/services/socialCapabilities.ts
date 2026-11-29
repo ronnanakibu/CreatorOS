@@ -24,6 +24,19 @@ export function getMetaGraphApiVersion(env: NodeJS.ProcessEnv = process.env): st
   return configured;
 }
 
+/**
+ * Optional numeric Facebook Page ID for single-instance direct Page discovery fallback
+ * when /me/accounts returns empty. Never exposed to frontend or public API responses.
+ */
+export function getMetaFacebookPageId(env: NodeJS.ProcessEnv = process.env): string | null {
+  const configured = env.META_FACEBOOK_PAGE_ID?.trim();
+  if (!configured) return null;
+  if (!/^\d+$/.test(configured)) {
+    throw new Error('Invalid META_FACEBOOK_PAGE_ID configuration; expected a numeric Facebook Page ID.');
+  }
+  return configured;
+}
+
 export function getPublicAppBaseUrl(requestOrigin?: string): string {
   const envUrl = process.env.APP_URL?.trim();
   if (envUrl && envUrl !== 'MY_APP_URL' && /^https?:\/\//i.test(envUrl)) {

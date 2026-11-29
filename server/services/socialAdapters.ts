@@ -537,6 +537,19 @@ function throwMetaGraphError(
   }
 
   if (
+    status === 404 ||
+    metaCode === 803 ||
+    (metaCode === 100 && /does not exist|unsupported get request/i.test(safeMsg))
+  ) {
+    throw new SocialAdapterError(
+      'META_PAGE_NOT_FOUND',
+      `${contextLabel} target was not found (${detail}).`,
+      404,
+      false
+    );
+  }
+
+  if (
     status === 401 ||
     status === 403 ||
     metaCode === 10 ||
@@ -544,7 +557,7 @@ function throwMetaGraphError(
     (metaCode !== null && metaCode >= 200 && metaCode <= 299)
   ) {
     throw new SocialAdapterError(
-      'META_PAGE_PERMISSION_MISSING',
+      fallbackCode === 'META_PAGE_ACCESS_DENIED' ? 'META_PAGE_ACCESS_DENIED' : 'META_PAGE_PERMISSION_MISSING',
       `${contextLabel} denied due to missing Meta permissions or authorization (${detail}).`,
       403,
       false
@@ -636,10 +649,127 @@ export async function verifyMetaPermissions(
   return { grantedScopes, missingPermissions };
 }
 
+function resolveInstagramAccountFromPage(page: any, expectedPageId?: string): {
+  account: DiscoveredInstagramAccount | null;
+  connectedOnlyLabel: string | null;
+} {
+  const pageId = typeof page?.id === 'string' ? page.id.trim() : '';
+  if (expectedPageId && (!pageId || pageId !== expectedPageId)) {
+    throw new SocialAdapterError(
+      'INSTAGRAM_PAGE_ID_MISMATCH',
+      `Meta direct Page lookup returned Page ID "${pageId || 'missing'}" which does not match configured META_FACEBOOK_PAGE_ID "${expectedPageId}".`,
+      502,
+      false
+    );
+  }
+  const rawPageName = typeof page?.name === 'string' ? page.name.trim() : '';
+  if (expectedPageId && !rawPageName) {
+    throw new SocialAdapterError(
+      'META_PAGE_NOT_FOUND',
+      `Meta direct Page lookup for Page ID "${expectedPageId}" did not return a valid Page name.`,
+      502,
+      false
+    );
+  }
+  const pageName = rawPageName || 'Facebook Page';
+  const igBiz = page?.instagram_business_account;
+  if (igBiz && typeof igBiz.id === 'string' && igBiz.id.trim()) {
+    const igId = igBiz.id.trim();
+    const rawUsername = typeof igBiz.username === 'string' ? igBiz.username.trim() : '';
+    const igName = (typeof igBiz.name === 'string' && igBiz.name.trim()) || rawUsername || pageName;
+    const normalizedType = normalizeInstagramAccountType(igBiz.account_type);
+    // graph.facebook.com Page.instagram_business_account only returns eligible Professional IG accounts
+    // and does not expose account_type on IGUser; classify omitted subtype honestly as PROFESSIONAL.
+    const resolvedAccountType = normalizedType === 'UNKNOWN' ? 'PROFESSIONAL' : normalizedType;
+    return {
+      account: {
+        pageId: pageId || 'unknown_page',
+        pageName,
+        accountId: igId,
+        accountHandle: rawUsername ? `@${rawUsername}` : `ig:${igId}`,
+        accountName: igName,
+        accountType: resolvedAccountType,
+      },
+      connectedOnlyLabel: null,
+    };
+  }
+  if (page?.connected_instagram_account?.id) {
+    const connectedId = String(page.connected_instagram_account.id).trim();
+    const connectedUser =
+      typeof page.connected_instagram_account.username === 'string' &&
+      page.connected_instagram_account.username.trim()
+        ? `@${page.connected_instagram_account.username.trim()}`
+        : `ig:${connectedId}`;
+    return {
+      account: null,
+      connectedOnlyLabel: `${pageName} (${connectedUser})`,
+    };
+  }
+  return { account: null, connectedOnlyLabel: null };
+}
+
+async function discoverDirectPageInstagramAccount(
+  params: { metaVersion: string; accessToken: string; pageId: string },
+  transport: HttpTransport
+): Promise<DiscoveredInstagramAccount> {
+  if (!/^\d+$/.test(params.pageId)) {
+    throw new SocialAdapterError(
+      'META_INVALID_PAGE_ID',
+      'Invalid META_FACEBOOK_PAGE_ID configuration; expected a numeric Facebook Page ID.',
+      400,
+      false
+    );
+  }
+  // Never request access_token in fields; always query with the Facebook User Access Token.
+  const directUrl = `https://graph.facebook.com/${params.metaVersion}/${encodeURIComponent(
+    params.pageId
+  )}?fields=${encodeURIComponent(
+    'id,name,instagram_business_account{id,username,name},connected_instagram_account{id,username,name}'
+  )}&access_token=${encodeURIComponent(params.accessToken)}`;
+
+  const res = await transportWithTimeout(transport, directUrl, { method: 'GET' });
+  const { parsed: json } = await parseJsonResponseSafely(res, `Meta /${params.pageId}`);
+  if (!res.ok) {
+    throwMetaGraphError(res.status, json, 'META_PAGE_ACCESS_DENIED', `Meta /${params.pageId}`);
+  }
+
+  const resolved = resolveInstagramAccountFromPage(json, params.pageId);
+  if (resolved.account) {
+    return resolved.account;
+  }
+  if (resolved.connectedOnlyLabel) {
+    throw new SocialAdapterError(
+      'INSTAGRAM_ACCOUNT_NOT_LINKED',
+      `Configured Facebook Page ${resolved.connectedOnlyLabel} returned connected_instagram_account without an eligible instagram_business_account. A connected_instagram_account alone is not eligible for Facebook Login Instagram Graph API access; ensure the Instagram account is Professional (Creator or Business), linked as the Page's instagram_business_account in Meta Business Portfolio / Page Settings, and selected during Facebook Login.`,
+      422,
+      false
+    );
+  }
+  throw new SocialAdapterError(
+    'INSTAGRAM_ACCOUNT_NOT_LINKED',
+    `Configured Facebook Page "${String(json?.name || params.pageId)}" (${params.pageId}) does not have a linked instagram_business_account.`,
+    422,
+    false
+  );
+}
+
 export async function discoverInstagramBusinessAccount(
-  params: { metaVersion: string; accessToken: string; maxPages?: number },
+  params: { metaVersion: string; accessToken: string; maxPages?: number; configuredPageId?: string | null },
   transport: HttpTransport = defaultTransport
 ): Promise<DiscoveredInstagramAccount> {
+  const rawConfiguredPageId =
+    params.configuredPageId !== undefined
+      ? params.configuredPageId?.trim() || null
+      : process.env.META_FACEBOOK_PAGE_ID?.trim() || null;
+  if (rawConfiguredPageId && !/^\d+$/.test(rawConfiguredPageId)) {
+    throw new SocialAdapterError(
+      'META_INVALID_PAGE_ID',
+      'Invalid META_FACEBOOK_PAGE_ID configuration; expected a numeric Facebook Page ID.',
+      400,
+      false
+    );
+  }
+
   const maxPages = Math.max(1, Math.min(params.maxPages ?? 10, 25));
   // Note: Graph API IGUser on graph.facebook.com supports {id,username,name} (requesting account_type
   // on IGUser triggers #100 nonexisting field on graph.facebook.com).
@@ -666,35 +796,11 @@ export async function discoverInstagramBusinessAccount(
         if (seenPageIds.has(pageId)) continue;
         seenPageIds.add(pageId);
       }
-      const pageName = typeof page?.name === 'string' && page.name.trim() ? page.name.trim() : 'Facebook Page';
-      const igBiz = page?.instagram_business_account;
-      if (igBiz && typeof igBiz.id === 'string' && igBiz.id.trim()) {
-        const igId = igBiz.id.trim();
-        const rawUsername = typeof igBiz.username === 'string' ? igBiz.username.trim() : '';
-        const igName =
-          (typeof igBiz.name === 'string' && igBiz.name.trim()) ||
-          rawUsername ||
-          pageName;
-        const normalizedType = normalizeInstagramAccountType(igBiz.account_type);
-        // graph.facebook.com Page.instagram_business_account only returns eligible Professional IG accounts
-        // and does not expose account_type on IGUser; classify omitted subtype honestly as PROFESSIONAL.
-        const resolvedAccountType = normalizedType === 'UNKNOWN' ? 'PROFESSIONAL' : normalizedType;
-        discovered.push({
-          pageId: pageId || 'unknown_page',
-          pageName,
-          accountId: igId,
-          accountHandle: rawUsername ? `@${rawUsername}` : `ig:${igId}`,
-          accountName: igName,
-          accountType: resolvedAccountType,
-        });
-      } else if (page?.connected_instagram_account?.id) {
-        const connectedId = String(page.connected_instagram_account.id).trim();
-        const connectedUser =
-          typeof page.connected_instagram_account.username === 'string' &&
-          page.connected_instagram_account.username.trim()
-            ? `@${page.connected_instagram_account.username.trim()}`
-            : `ig:${connectedId}`;
-        connectedOnlyPages.push(`${pageName} (${connectedUser})`);
+      const resolved = resolveInstagramAccountFromPage(page);
+      if (resolved.account) {
+        discovered.push(resolved.account);
+      } else if (resolved.connectedOnlyLabel) {
+        connectedOnlyPages.push(resolved.connectedOnlyLabel);
       }
     }
 
@@ -707,6 +813,17 @@ export async function discoverInstagramBusinessAccount(
     } else {
       nextUrl = candidateNext;
     }
+  }
+
+  if (discovered.length === 0 && rawConfiguredPageId) {
+    return discoverDirectPageInstagramAccount(
+      {
+        metaVersion: params.metaVersion,
+        accessToken: params.accessToken,
+        pageId: rawConfiguredPageId,
+      },
+      transport
+    );
   }
 
   if (discovered.length === 0) {
