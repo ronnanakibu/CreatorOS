@@ -1246,8 +1246,11 @@ test('v2.4 Restore Transaction Rollback & Storage-Root Symlink / Retention Harde
   assert.equal(fs.existsSync(path.join(targetMarkerStaged, '.creator-os.lock')), false);
   assert.ok(fs.readdirSync(targetMarkerStaged).some((n) => n.startsWith('.pre-restore-')));
 
-  // Failure while installing marker (target has NO original marker; .store.initialized is an un-renamable dir)
-  const targetMarkerInstallFail = path.join(txRoot, 'target-marker-install-fail');
+  // Directory at .store.initialized -> rejected fail-closed with INVALID_INIT_MARKER BEFORE touching live data
+  const targetMarkerInstallFail = path.join(txRoot, 'target-marker-dir');
+  await seedLiveTarget(targetMarkerInstallFail);
+  const origStoreDirFail = fs.readFileSync(path.join(targetMarkerInstallFail, 'store.json'));
+  fs.unlinkSync(path.join(targetMarkerInstallFail, '.store.initialized'));
   fs.mkdirSync(path.join(targetMarkerInstallFail, '.store.initialized', 'keep'), { recursive: true });
   await assert.rejects(
     () =>
@@ -1255,11 +1258,15 @@ test('v2.4 Restore Transaction Rollback & Storage-Root Symlink / Retention Harde
         backupDir: backup.backupDir,
         targetDataDir: targetMarkerInstallFail,
       }),
-    /EISDIR|EPERM|ENOTEMPTY|EEXIST/
+    /INVALID_INIT_MARKER/
   );
-  assert.equal(fs.existsSync(path.join(targetMarkerInstallFail, 'store.json')), false);
-  assert.equal(fs.existsSync(path.join(targetMarkerInstallFail, 'storage')), false);
-  assert.equal(fs.readdirSync(targetMarkerInstallFail).some((n) => n.startsWith('.restore-init-')), false);
+  assert.deepEqual(fs.readFileSync(path.join(targetMarkerInstallFail, 'store.json')), origStoreDirFail);
+  assert.deepEqual(
+    fs.readFileSync(path.join(targetMarkerInstallFail, 'storage', 'ws_old', 'old-clip.mp4')),
+    Buffer.from('OLD_MEDIA_BYTES')
+  );
+  assert.equal(fs.readdirSync(targetMarkerInstallFail).some((n) => n.startsWith('.pre-restore-')), false);
+  assert.equal(fs.lstatSync(path.join(targetMarkerInstallFail, '.store.initialized')).isDirectory(), true);
   assert.equal(fs.existsSync(path.join(targetMarkerInstallFail, '.creator-os.lock')), false);
 
   // Failure AFTER marker_installed (with original marker present -> restored byte-for-byte)
@@ -1408,5 +1415,106 @@ test('v2.4 Restore Transaction Rollback & Storage-Root Symlink / Retention Harde
       () => createFullInstanceBackup({ dataDir: symDataDir, backupRoot: path.join(txRoot, 'sym-bkp') }),
       /SYMLINK_IN_STORAGE_BLOCKED|STORAGE_BOUNDARY_VIOLATION/
     );
+  });
+
+  // F. RESTORE_ROLLBACK_INCOMPLETE: commit fails AND rollback fails -> explicit error with cause, snapshot intact, lock released
+  const targetRollbackFail = path.join(txRoot, 'target-rollback-incomplete');
+  await seedLiveTarget(targetRollbackFail);
+  let capturedErr: unknown = null;
+  try {
+    await restoreFullInstanceBackup({
+      backupDir: backup.backupDir,
+      targetDataDir: targetRollbackFail,
+      onCommitStep: (step) => {
+        if (step === 'store_installed') {
+          const snapDirName = fs.readdirSync(targetRollbackFail).find((n) => n.startsWith('.pre-restore-'));
+          if (snapDirName) {
+            fs.unlinkSync(path.join(targetRollbackFail, snapDirName, 'store.json'));
+          }
+          throw new Error('INJECTED_COMMIT_FAILURE');
+        }
+      },
+    });
+  } catch (err) {
+    capturedErr = err;
+  }
+  assert.ok(capturedErr instanceof Error);
+  assert.match(capturedErr.message, /RESTORE_ROLLBACK_INCOMPLETE/);
+  assert.match(capturedErr.message, /store:/);
+  assert.equal((capturedErr.cause as Error)?.message, 'INJECTED_COMMIT_FAILURE');
+  assert.ok(fs.readdirSync(targetRollbackFail).some((n) => n.startsWith('.pre-restore-')));
+  assert.equal(fs.existsSync(path.join(targetRollbackFail, '.creator-os.lock')), false);
+
+  // G. Non-regular initialization marker edge cases (regular, missing, symlink, dangling symlink)
+  const targetRegularMarker = path.join(txRoot, 'target-regular-marker');
+  await seedLiveTarget(targetRegularMarker);
+  const resRegular = await restoreFullInstanceBackup({
+    backupDir: backup.backupDir,
+    targetDataDir: targetRegularMarker,
+  });
+  assert.equal(resRegular.restored, true);
+  assert.equal(fs.lstatSync(path.join(targetRegularMarker, '.store.initialized')).isFile(), true);
+
+  const targetMissingMarker = path.join(txRoot, 'target-missing-marker');
+  await seedLiveTarget(targetMissingMarker);
+  fs.unlinkSync(path.join(targetMissingMarker, '.store.initialized'));
+  const resMissing = await restoreFullInstanceBackup({
+    backupDir: backup.backupDir,
+    targetDataDir: targetMissingMarker,
+  });
+  assert.equal(resMissing.restored, true);
+  assert.equal(fs.lstatSync(path.join(targetMissingMarker, '.store.initialized')).isFile(), true);
+
+  await t.test('rejects symlink and dangling symlink at .store.initialized before touching live data', async (subT) => {
+    const markerOutside = path.join(txRoot, 'marker-outside.txt');
+    fs.writeFileSync(markerOutside, 'outside-marker', 'utf8');
+
+    const targetSymMarker = path.join(txRoot, 'target-sym-marker');
+    await seedLiveTarget(targetSymMarker);
+    const origStoreSym = fs.readFileSync(path.join(targetSymMarker, 'store.json'));
+    fs.unlinkSync(path.join(targetSymMarker, '.store.initialized'));
+
+    if (process.platform === 'win32') {
+      try {
+        fs.symlinkSync(markerOutside, path.join(targetSymMarker, '.store.initialized'));
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        assert.equal(code, 'EPERM', `Unexpected Windows symlink error code: ${code}`);
+        subT.skip(
+          'ENVIRONMENT_BLOCKED: Windows symlink creation requires Administrator or Developer Mode (EPERM)'
+        );
+        return;
+      }
+    } else {
+      fs.symlinkSync(markerOutside, path.join(targetSymMarker, '.store.initialized'));
+    }
+
+    await assert.rejects(
+      () => restoreFullInstanceBackup({ backupDir: backup.backupDir, targetDataDir: targetSymMarker }),
+      /INVALID_INIT_MARKER/
+    );
+    assert.deepEqual(fs.readFileSync(path.join(targetSymMarker, 'store.json')), origStoreSym);
+    assert.equal(fs.lstatSync(path.join(targetSymMarker, '.store.initialized')).isSymbolicLink(), true);
+    assert.equal(fs.readdirSync(targetSymMarker).some((n) => n.startsWith('.pre-restore-')), false);
+    assert.equal(fs.existsSync(path.join(targetSymMarker, '.creator-os.lock')), false);
+
+    // Dangling symlink
+    const targetDanglingMarker = path.join(txRoot, 'target-dangling-marker');
+    await seedLiveTarget(targetDanglingMarker);
+    const origStoreDang = fs.readFileSync(path.join(targetDanglingMarker, 'store.json'));
+    fs.unlinkSync(path.join(targetDanglingMarker, '.store.initialized'));
+    fs.symlinkSync(
+      path.join(txRoot, 'does-not-exist-target.txt'),
+      path.join(targetDanglingMarker, '.store.initialized')
+    );
+
+    await assert.rejects(
+      () => restoreFullInstanceBackup({ backupDir: backup.backupDir, targetDataDir: targetDanglingMarker }),
+      /INVALID_INIT_MARKER/
+    );
+    assert.deepEqual(fs.readFileSync(path.join(targetDanglingMarker, 'store.json')), origStoreDang);
+    assert.equal(fs.lstatSync(path.join(targetDanglingMarker, '.store.initialized')).isSymbolicLink(), true);
+    assert.equal(fs.readdirSync(targetDanglingMarker).some((n) => n.startsWith('.pre-restore-')), false);
+    assert.equal(fs.existsSync(path.join(targetDanglingMarker, '.creator-os.lock')), false);
   });
 });

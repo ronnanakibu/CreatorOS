@@ -185,13 +185,10 @@ export async function restoreFullInstanceBackup(options: {
   const liveStorageDir = path.join(targetDataDir, 'storage');
   const initMarkerPath = getInitializedMarkerPath(targetDataDir);
 
-  const hadOriginalStore = fs.existsSync(liveStorePath);
-  const hadOriginalStorage = fs.existsSync(liveStorageDir);
-  const hadOriginalInitMarker = fs.existsSync(initMarkerPath);
-  const originalInitMarkerBytes =
-    hadOriginalInitMarker && fs.lstatSync(initMarkerPath).isFile()
-      ? fs.readFileSync(initMarkerPath)
-      : null;
+  let hadOriginalStore = false;
+  let hadOriginalStorage = false;
+  let hadOriginalInitMarker = false;
+  let originalInitMarkerBytes: Buffer | null = null;
 
   let preRestoreSnapshotDir: string | null = null;
   let storageMovedToSnapshot = false;
@@ -200,6 +197,32 @@ export async function restoreFullInstanceBackup(options: {
   let initMarkerWritten = false;
 
   try {
+    let initMarkerLstat: fs.Stats | null = null;
+    try {
+      initMarkerLstat = fs.lstatSync(initMarkerPath);
+    } catch (statErr) {
+      if ((statErr as NodeJS.ErrnoException).code !== 'ENOENT') {
+        throw statErr;
+      }
+    }
+
+    if (initMarkerLstat) {
+      if (initMarkerLstat.isSymbolicLink()) {
+        throw new Error(
+          `INVALID_INIT_MARKER: Refusing restore because .store.initialized is a symbolic link (${initMarkerPath}).`
+        );
+      }
+      if (!initMarkerLstat.isFile()) {
+        throw new Error(
+          `INVALID_INIT_MARKER: Refusing restore because .store.initialized is not a regular file (${initMarkerPath}).`
+        );
+      }
+    }
+
+    hadOriginalStore = fs.existsSync(liveStorePath);
+    hadOriginalStorage = fs.existsSync(liveStorageDir);
+    hadOriginalInitMarker = Boolean(initMarkerLstat);
+    originalInitMarkerBytes = hadOriginalInitMarker ? fs.readFileSync(initMarkerPath) : null;
     // 1. Stage verified store.json & media binaries inside targetDataDir (same filesystem for atomic rename)
     fs.copyFileSync(path.join(verified.backupDir, 'store.json'), stagedStorePath);
     try {
