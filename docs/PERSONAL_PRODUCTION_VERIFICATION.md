@@ -61,14 +61,17 @@ Tested with both `./node_modules/.bin/tsx server.ts` and `bun run server.ts` (ma
    - Signed in with the CLI-bootstrapped owner account (`owner@private.studio`) and loaded `/overview` cleanly.
    - Browser console report: **`Errors: 0, Warnings: 0`** (zero CSP violations, zero JS exceptions, zero failed API requests).
 
-### 3.4 Docker Packaging Verification Status
+### 3.4 Docker & CI Verification Status
 
 | Check | Status | Notes |
 | --- | :---: | --- |
-| `Dockerfile` non-root user (`1001:1001`) portable remediation | **REMEDIATED (STATICALLY VERIFIED)** | Replaced Debian-missing `addgroup`/`adduser` with portable `groupadd`/`useradd` (with `addgroup`/`adduser` fallback), explicit `/app/.data` & `/app/.data/storage` ownership `1001:1001`, and `USER 1001:1001`. |
+| `Dockerfile` non-root user (`1001:1001`) portable remediation | **PASS (CI VERIFIED)** | Replaced Debian-missing `addgroup`/`adduser` with portable `groupadd`/`useradd` (with `addgroup`/`adduser` fallback), `/app/.data` & `/app/.data/storage` ownership `1001:1001`, and `USER 1001:1001`. Built cleanly in GitHub Actions (`docker build -t creator-os:ci .`, run `46218455356`). |
 | `.env.production.example` + `.gitignore` + `.dockerignore` | **PASS** | Template created with all v2.4 production variables and placeholder secrets; `.gitignore` unignores `!.env.production.example`; `.dockerignore` permits template while excluding `.env` / `.env.*`; `validateProductionConfig()` returned `{"valid":true,"errors":[],"warnings":[]}`. |
 | `compose.prod.yaml` & docs port alignment (`127.0.0.1:8080:8080`) | **PASS** | Aligned `compose.prod.yaml` host port binding to `127.0.0.1:8080:8080`, added `stop_grace_period: 30s`, and aligned `README.md` + `docs/PERSONAL_PRODUCTION_DEPLOYMENT.md` (including Windows PowerShell Docker Desktop guide). |
-| `docker build -t creator-os:2.4-personal .` / `docker compose -f compose.prod.yaml config` / live container runtime | **`NOT_PROVISIONED`** | `docker` CLI/daemon is not installed on this Windows verification host (`docker` command not found). Must be verified on GitHub Actions CI or the owner's Docker Desktop host before going live. |
+| GitHub Actions CI (`Creator OS CI`, PR #1) | **PASS** | Run <https://github.com/ronnanakibu/CreatorOS/actions/runs/46218455356> (`f62ddcea5df4133c70da1c84297f2d65e60ea701`) passed all steps: `bun install --frozen-lockfile`, `typecheck`, `lint`, `npm test` (including Linux symlink test), `npm run build`, `bun audit`, and `docker build -t creator-os:ci .`. |
+| Local Windows `bun install --frozen-lockfile` & `bun audit` | **PASS** | Bun `1.4.4`: `12 packages installed [8.53s]`, `No vulnerabilities found (checked 347 packages) [368.00ms]`. |
+| Local Windows `npm test` symlink escape subtest | **BLOCKED** | `server/v24.personalProduction.test.ts` subtest `blocks symlink escape in private storage` verified `EPERM` and marked `ENVIRONMENT_BLOCKED` on unprivileged Windows (`28` passed, `0` failed, `1` skipped). |
+| Local Windows `docker build -t creator-os:2.4-personal .`, `docker compose -f compose.prod.yaml config` & live container runtime | **NOT_RUN** | `docker` CLI / Docker Desktop is not installed on this Windows verification host (`DOCKER_FOUND=False`). Owner must run `docker build`, `docker compose config`, and `docker compose -f compose.prod.yaml up -d --build` on their target Docker Desktop host and verify non-root UID/GID, `/healthz`, `/readyz`, persistence, and `SIGTERM` before going live. |
 
 ---
 
