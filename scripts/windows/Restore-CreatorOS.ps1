@@ -86,17 +86,17 @@ if (-not $Force) {
 
 $runningIds = @(docker compose -f $ComposeFile ps --status running -q $ServiceName 2>$null | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
 $wasRunning = ($runningIds.Count -gt 0)
-
-if ($wasRunning) {
-  Write-Host "[Creator OS] Stopping service '$ServiceName' before restore..."
-  docker compose -f $ComposeFile stop -t 30 $ServiceName | Out-Null
-  if ($LASTEXITCODE -ne 0) {
-    throw "COMPOSE_STOP_FAILED: Failed to stop '$ServiceName' cleanly."
-  }
-}
-
 $operationErr = $null
+
 try {
+  if ($wasRunning) {
+    Write-Host "[Creator OS] Stopping service '$ServiceName' before restore..."
+    docker compose -f $ComposeFile stop -t 30 $ServiceName | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+      throw "COMPOSE_STOP_FAILED: Failed to stop '$ServiceName' cleanly."
+    }
+  }
+
   Write-Host "[Creator OS] Restoring '$leafName' into volume '$VolumeName'..."
   $restoreJson = docker run --rm `
     -v "${VolumeName}:/app/.data" `

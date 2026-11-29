@@ -421,7 +421,52 @@ jobs:
           docker exec "$CID" sh -c 'ls -d /app/.data/.pre-restore-* >/dev/null'
           test -d "${PS_BKP_ROOT}/${BKP_NAME}"
           curl -fsS http://127.0.0.1:8080/readyz | node -e "const r = JSON.parse(require('fs').readFileSync(0,'utf8')); if (r.ready !== true) process.exit(1);"
-          echo "PowerShell Backup/Verify/Restore wrapper suite passed."
+
+          # 5. Simulated partial service-stop failure in BOTH Backup-CreatorOS.ps1 and Restore-CreatorOS.ps1
+          SHIM_DIR="/tmp/ps-docker-shim-${GITHUB_RUN_ID}"
+          mkdir -p "$SHIM_DIR"
+          cat > "${SHIM_DIR}/docker" <<'SHIM'
+          #!/usr/bin/env bash
+          if [ "${1:-}" = "compose" ] && echo " $* " | grep -q " stop "; then
+            /usr/bin/docker "$@" || true
+            exit 1
+          fi
+          exec /usr/bin/docker "$@"
+          SHIM
+          chmod +x "${SHIM_DIR}/docker"
+
+          # 5a. Initially running -> stop fails -> Backup-CreatorOS.ps1 throws COMPOSE_STOP_FAILED AND restarts service to ready=true
+          if PATH="${SHIM_DIR}:${PATH}" COMPOSE_PROJECT_NAME="$PS_PROJ" pwsh -NoProfile -File scripts/windows/Backup-CreatorOS.ps1 \
+            -BackupRoot "$PS_BKP_ROOT" -RetentionCount 5 \
+            -ComposeFile "$PS_OVERRIDE" -ServiceName creator-os -VolumeName "$PS_VOL" -ImageName creator-os:ci 2>/dev/null; then
+            echo "Expected Backup-CreatorOS.ps1 to fail on simulated stop error"
+            rm -rf "$SHIM_DIR"
+            exit 1
+          fi
+          [ "$(docker inspect --format '{{.State.Running}}' "$CID")" = "true" ]
+          curl -fsS http://127.0.0.1:8080/readyz | node -e "const r = JSON.parse(require('fs').readFileSync(0,'utf8')); if (r.ready !== true) process.exit(1);"
+
+          # 5b. Initially running -> stop fails -> Restore-CreatorOS.ps1 throws COMPOSE_STOP_FAILED AND restarts service to ready=true
+          if PATH="${SHIM_DIR}:${PATH}" COMPOSE_PROJECT_NAME="$PS_PROJ" pwsh -NoProfile -File scripts/windows/Restore-CreatorOS.ps1 \
+            -BackupName "$BKP_NAME" -BackupRoot "$PS_BKP_ROOT" \
+            -ComposeFile "$PS_OVERRIDE" -ServiceName creator-os -VolumeName "$PS_VOL" -ImageName creator-os:ci -Force 2>/dev/null; then
+            echo "Expected Restore-CreatorOS.ps1 to fail on simulated stop error"
+            rm -rf "$SHIM_DIR"
+            exit 1
+          fi
+          [ "$(docker inspect --format '{{.State.Running}}' "$CID")" = "true" ]
+          curl -fsS http://127.0.0.1:8080/readyz | node -e "const r = JSON.parse(require('fs').readFileSync(0,'utf8')); if (r.ready !== true) process.exit(1);"
+
+          # 5c. Initially stopped -> Backup-CreatorOS.ps1 & Restore-CreatorOS.ps1 never start the service
+          docker compose -p "$PS_PROJ" -f "$PS_OVERRIDE" stop -t 30
+          [ "$(docker inspect --format '{{.State.Running}}' "$CID")" = "false" ]
+          PATH="${SHIM_DIR}:${PATH}" COMPOSE_PROJECT_NAME="$PS_PROJ" pwsh -NoProfile -File scripts/windows/Restore-CreatorOS.ps1 \
+            -BackupName "$BKP_NAME" -BackupRoot "$PS_BKP_ROOT" \
+            -ComposeFile "$PS_OVERRIDE" -ServiceName creator-os -VolumeName "$PS_VOL" -ImageName creator-os:ci -Force
+          [ "$(docker inspect --format '{{.State.Running}}' "$CID")" = "false" ]
+
+          rm -rf "$SHIM_DIR"
+          echo "PowerShell Backup/Verify/Restore wrapper suite (including partial-stop recovery) passed."
 
       - name: Cleanup temporary CI Docker resources
         if: always()

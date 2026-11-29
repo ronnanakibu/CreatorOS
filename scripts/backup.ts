@@ -23,11 +23,17 @@ export interface FullInstanceBackupManifest {
   totalMediaBytes: number;
 }
 
+export interface InvalidBackupCandidate {
+  name: string;
+  reason: string;
+}
+
 export interface FullBackupResult {
   backupDir: string;
   manifestPath: string;
   manifest: FullInstanceBackupManifest;
   prunedBackups: string[];
+  invalidCandidates: InvalidBackupCandidate[];
 }
 
 function sha256File(filePath: string): Promise<string> {
@@ -236,35 +242,39 @@ export async function createFullInstanceBackup(options: {
     // 5. Verify newly generated backup integrity BEFORE pruning any older backups
     await verifyFullInstanceBackup(finalDir);
 
-    // 6. Non-destructive retention pruning (only count complete backups with valid manifest; never prune finalDir or leave < 1)
+    // 6. Non-destructive retention pruning:
+    //    - Validate every candidate with verifyFullInstanceBackup()
+    //    - Count ONLY fully verified backups toward retention quota
+    //    - Preserve malformed/corrupt candidates for investigation (reported in invalidCandidates)
+    //    - Never prune finalDir or leave < 1 verified good backup
     const effectiveRetention = Math.max(1, retentionCount);
     const prunedBackups: string[] = [];
-    const existingDirs = fs
+    const invalidCandidates: InvalidBackupCandidate[] = [];
+    const candidateDirs = fs
       .readdirSync(backupRoot, { withFileTypes: true })
       .filter((d) => d.isDirectory() && d.name.startsWith('creator-os-backup-'))
-      .map((d) => {
-        const fullPath = path.join(backupRoot, d.name);
-        const manifestFile = path.join(fullPath, 'manifest.json');
-        let hasValidManifest = false;
-        if (fs.existsSync(manifestFile)) {
-          try {
-            const parsed = JSON.parse(fs.readFileSync(manifestFile, 'utf8')) as { formatVersion?: number };
-            hasValidManifest = parsed?.formatVersion === 1;
-          } catch {
-            hasValidManifest = false;
-          }
-        }
-        return {
-          name: d.name,
-          fullPath,
-          hasValidManifest,
-        };
-      })
-      .filter((d) => d.hasValidManifest)
       .sort((a, b) => b.name.localeCompare(a.name));
 
-    if (existingDirs.length > effectiveRetention) {
-      const toRemove = existingDirs.slice(effectiveRetention).filter((d) => d.fullPath !== finalDir);
+    const verifiedDirs: Array<{ name: string; fullPath: string }> = [];
+    for (const entry of candidateDirs) {
+      const fullPath = path.join(backupRoot, entry.name);
+      if (fullPath === finalDir) {
+        verifiedDirs.push({ name: entry.name, fullPath });
+        continue;
+      }
+      try {
+        await verifyFullInstanceBackup(fullPath);
+        verifiedDirs.push({ name: entry.name, fullPath });
+      } catch (verifyErr) {
+        invalidCandidates.push({
+          name: entry.name,
+          reason: verifyErr instanceof Error ? verifyErr.message : String(verifyErr),
+        });
+      }
+    }
+
+    if (verifiedDirs.length > effectiveRetention) {
+      const toRemove = verifiedDirs.slice(effectiveRetention).filter((d) => d.fullPath !== finalDir);
       for (const old of toRemove) {
         fs.rmSync(old.fullPath, { recursive: true, force: true });
         prunedBackups.push(old.name);
@@ -276,6 +286,7 @@ export async function createFullInstanceBackup(options: {
       manifestPath: path.join(finalDir, 'manifest.json'),
       manifest,
       prunedBackups,
+      invalidCandidates,
     };
   } catch (err) {
     // Clean up failed staging directory without touching any prior backups
@@ -319,6 +330,7 @@ async function main() {
         mediaCount: result.manifest.mediaFiles.length,
         totalMediaBytes: result.manifest.totalMediaBytes,
         prunedBackups: result.prunedBackups,
+        invalidCandidates: result.invalidCandidates,
       },
       null,
       2
