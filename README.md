@@ -31,7 +31,7 @@ A non-root multi-stage `Dockerfile` (UID/GID `1001`, `PORT=8080`, `DATA_DIR=/app
 1. Copy `.env.production.example` to `.env.production` and set strong 64-hex-char `SESSION_SECRET` and `TOKEN_ENCRYPTION_KEYS` plus your HTTPS `APP_URL`.
 2. Start with `docker compose -f compose.prod.yaml up -d --build`.
 3. Verify `http://127.0.0.1:8080/healthz`, `http://127.0.0.1:8080/readyz`, and bootstrap your single owner account.
-4. On Windows Docker Desktop, use `scripts/windows/Backup-CreatorOS.ps1`, `Verify-CreatorOSBackup.ps1`, and `Restore-CreatorOS.ps1` for safe backups and verified restores (keep `TOKEN_ENCRYPTION_KEYS` backed up separately in a password manager).
+4. On Windows Docker Desktop, use `scripts/windows/Backup-CreatorOS.ps1`, `Verify-CreatorOSBackup.ps1`, and `Restore-CreatorOS.ps1` for safe backups (verified before pruning, rejecting symlinked `storage/`) and transactional restores with `.pre-restore-*` rollback & `/readyz` checks (keep `TOKEN_ENCRYPTION_KEYS` backed up separately in a password manager).
 
 See [`docs/PERSONAL_PRODUCTION_DEPLOYMENT.md`](docs/PERSONAL_PRODUCTION_DEPLOYMENT.md) for full Linux and **Windows Docker Desktop** instructions.
 

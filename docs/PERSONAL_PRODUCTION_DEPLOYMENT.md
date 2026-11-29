@@ -274,6 +274,14 @@ Creator OS provides three PowerShell wrappers that reuse `scripts/backup.ts` and
 .\scripts\windows\Restore-CreatorOS.ps1 -BackupName "creator-os-backup-<TIMESTAMP>"
 ```
 
+#### Rollback, Retention & Storage Guarantees
+
+- **Transactional Restore Rollback:** `scripts/restore.ts` snapshots the previous `store.json`, `storage/`, and `.store.initialized` into `.pre-restore-<TIMESTAMP>` before touching live paths, then commits `storage/`, `store.json`, and `.store.initialized` with journaled rollback. If any commit step fails, newly installed partial data is removed, the original `store.json`, `storage/`, and `.store.initialized` are restored, the `.pre-restore-*` snapshot is preserved, and the process lock is released.
+- **Recovering `.pre-restore-*` Manually (if ever needed):** After any restore, the prior state remains inside the volume at `/app/.data/.pre-restore-<TIMESTAMP>` (`store.json`, `storage/`, `.store.initialized`). Stop Creator OS (`docker compose -f compose.prod.yaml stop`), inspect or copy those files back into `/app/.data/` inside a helper container, and start Creator OS again.
+- **Service Restart & Readiness:** `Backup-CreatorOS.ps1` and `Restore-CreatorOS.ps1` only restart `creator-os` if it was running before the operation, and wait for `/readyz` (`ready: true`). If backup/restore fails while the service was initially running, the wrapper still attempts to restart and reports both the primary error and the recovered service state (or prints `docker compose -f compose.prod.yaml up -d` if manual recovery is needed).
+- **Retention Semantics:** `scripts/backup.ts` validates the newly created backup with `verifyFullInstanceBackup()` **before** pruning older backups, ignores incomplete/corrupt `creator-os-backup-*` directories, never prunes existing backups when a backup fails, and always preserves at least `1` valid verified backup.
+- **Symlink Restrictions:** `DATA_DIR/storage` and all media files inside it must be real directories/regular files. Symlinked storage roots, nested symlinks, and junctions resolving outside `DATA_DIR` are rejected fail-closed.
+
 ---
 
 ## 7. Direct Host Deployment (Linux Alternative to Docker)

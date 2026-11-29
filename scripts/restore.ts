@@ -149,6 +149,7 @@ export async function restoreFullInstanceBackup(options: {
   targetDataDir: string;
   verifyOnly?: boolean;
   skipProcessLock?: boolean;
+  onCommitStep?: (step: 'storage_installed' | 'store_installed') => void;
 }): Promise<RestoreFullBackupResult> {
   const verified = await verifyFullInstanceBackup(options.backupDir);
   const targetDataDir = path.resolve(options.targetDataDir);
@@ -176,10 +177,27 @@ export async function restoreFullInstanceBackup(options: {
   const stageId = `${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
   const stagedStorePath = path.join(targetDataDir, `.restore-store-${stageId}.tmp`);
   const stagedStorageDir = path.join(targetDataDir, `.restore-storage-${stageId}.tmp`);
+
+  const liveStorePath = path.join(targetDataDir, 'store.json');
+  const liveStorageDir = path.join(targetDataDir, 'storage');
+  const initMarkerPath = getInitializedMarkerPath(targetDataDir);
+
+  const hadOriginalStore = fs.existsSync(liveStorePath);
+  const hadOriginalStorage = fs.existsSync(liveStorageDir);
+  const hadOriginalInitMarker = fs.existsSync(initMarkerPath);
+  const originalInitMarkerContent =
+    hadOriginalInitMarker && fs.lstatSync(initMarkerPath).isFile()
+      ? fs.readFileSync(initMarkerPath, 'utf8')
+      : null;
+
   let preRestoreSnapshotDir: string | null = null;
+  let storageMovedToSnapshot = false;
+  let storageInstalled = false;
+  let storeInstalled = false;
+  let initMarkerWritten = false;
 
   try {
-    // 1. Copy verified store.json & media binaries into staging inside targetDataDir (same filesystem for atomic rename)
+    // 1. Stage verified store.json & media binaries inside targetDataDir (same filesystem for atomic rename)
     fs.copyFileSync(path.join(verified.backupDir, 'store.json'), stagedStorePath);
     try {
       fs.chmodSync(stagedStorePath, 0o600);
@@ -203,30 +221,41 @@ export async function restoreFullInstanceBackup(options: {
       }
     }
 
-    // 2. Preserve existing live store/storage in a pre-restore safety folder before swapping
-    const liveStorePath = path.join(targetDataDir, 'store.json');
-    const liveStorageDir = path.join(targetDataDir, 'storage');
-    if (fs.existsSync(liveStorePath) || fs.existsSync(liveStorageDir)) {
+    // 2. Snapshot existing live store, storage, and init marker before any live path is replaced
+    if (hadOriginalStore || hadOriginalStorage || hadOriginalInitMarker) {
       const snapStamp = new Date().toISOString().replace(/[:.]/g, '-');
       preRestoreSnapshotDir = path.join(targetDataDir, `.pre-restore-${snapStamp}`);
       fs.mkdirSync(preRestoreSnapshotDir, { recursive: true, mode: 0o700 });
-      if (fs.existsSync(liveStorePath)) {
+      if (hadOriginalStore) {
         fs.copyFileSync(liveStorePath, path.join(preRestoreSnapshotDir, 'store.json'));
       }
-      if (fs.existsSync(liveStorageDir)) {
+      if (hadOriginalInitMarker && originalInitMarkerContent !== null) {
+        fs.writeFileSync(
+          path.join(preRestoreSnapshotDir, '.store.initialized'),
+          originalInitMarkerContent,
+          { encoding: 'utf8', mode: 0o600 }
+        );
+      }
+      if (hadOriginalStorage) {
         fs.renameSync(liveStorageDir, path.join(preRestoreSnapshotDir, 'storage'));
+        storageMovedToSnapshot = true;
       }
     }
 
-    // 3. Atomic commit of staged storage + store.json
+    // 3. Journaled commit: install storage, install store.json, update initialization marker
     fs.renameSync(stagedStorageDir, liveStorageDir);
-    fs.renameSync(stagedStorePath, liveStorePath);
+    storageInstalled = true;
+    options.onCommitStep?.('storage_installed');
 
-    // Record initialization marker
-    fs.writeFileSync(getInitializedMarkerPath(targetDataDir), new Date().toISOString(), {
+    fs.renameSync(stagedStorePath, liveStorePath);
+    storeInstalled = true;
+    options.onCommitStep?.('store_installed');
+
+    fs.writeFileSync(initMarkerPath, new Date().toISOString(), {
       encoding: 'utf8',
       mode: 0o600,
     });
+    initMarkerWritten = true;
 
     return {
       restored: true,
@@ -238,18 +267,58 @@ export async function restoreFullInstanceBackup(options: {
       storeChecksumSha256: verified.manifest.storeChecksumSha256,
     };
   } catch (err) {
-    // Roll back live storage if it was moved into preRestoreSnapshotDir before error
-    if (preRestoreSnapshotDir) {
+    // Journaled rollback: restore exact pre-restore state while preserving .pre-restore-* snapshot
+    if (initMarkerWritten) {
+      try {
+        if (hadOriginalInitMarker && originalInitMarkerContent !== null) {
+          fs.writeFileSync(initMarkerPath, originalInitMarkerContent, {
+            encoding: 'utf8',
+            mode: 0o600,
+          });
+        } else if (!hadOriginalInitMarker && fs.existsSync(initMarkerPath)) {
+          fs.unlinkSync(initMarkerPath);
+        }
+      } catch {
+        // best-effort rollback
+      }
+    }
+
+    if (storeInstalled) {
+      try {
+        if (hadOriginalStore && preRestoreSnapshotDir) {
+          const snapStore = path.join(preRestoreSnapshotDir, 'store.json');
+          if (fs.existsSync(snapStore)) {
+            fs.copyFileSync(snapStore, liveStorePath);
+          }
+        } else if (!hadOriginalStore && fs.existsSync(liveStorePath)) {
+          fs.unlinkSync(liveStorePath);
+        }
+      } catch {
+        // best-effort rollback
+      }
+    }
+
+    if (storageInstalled) {
+      try {
+        if (fs.existsSync(liveStorageDir)) {
+          fs.rmSync(liveStorageDir, { recursive: true, force: true });
+        }
+      } catch {
+        // best-effort rollback
+      }
+    }
+
+    if (storageMovedToSnapshot && preRestoreSnapshotDir) {
       const movedStorage = path.join(preRestoreSnapshotDir, 'storage');
-      const liveStorageDir = path.join(targetDataDir, 'storage');
       if (fs.existsSync(movedStorage) && !fs.existsSync(liveStorageDir)) {
         try {
-          fs.renameSync(movedStorage, liveStorageDir);
+          fs.cpSync(movedStorage, liveStorageDir, { recursive: true });
         } catch {
           // best-effort rollback
         }
       }
     }
+
     try {
       if (fs.existsSync(stagedStorePath)) fs.unlinkSync(stagedStorePath);
       if (fs.existsSync(stagedStorageDir)) fs.rmSync(stagedStorageDir, { recursive: true, force: true });

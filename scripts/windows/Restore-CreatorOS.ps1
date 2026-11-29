@@ -95,7 +95,7 @@ if ($wasRunning) {
   }
 }
 
-$restoreSucceeded = $false
+$operationErr = $null
 try {
   Write-Host "[Creator OS] Restoring '$leafName' into volume '$VolumeName'..."
   $restoreJson = docker run --rm `
@@ -109,7 +109,6 @@ try {
   }
 
   $parsed = ($restoreJson -join "`n") | ConvertFrom-Json
-  $restoreSucceeded = $true
 
   Write-Host ''
   Write-Host '=== Creator OS Restore Complete ==='
@@ -118,29 +117,50 @@ try {
   Write-Host "Store SHA-256      : $($parsed.storeChecksumSha256)"
   Write-Host "Verified Media     : $($parsed.verifiedMediaCount)"
 }
+catch {
+  $operationErr = $_
+}
 finally {
   if ($wasRunning) {
     Write-Host "[Creator OS] Restarting service '$ServiceName'..."
+    $restartOk = $false
+    $readyOk = $false
     docker compose -f $ComposeFile start $ServiceName | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-      Write-Warning "Failed to restart '$ServiceName'. Run: docker compose -f `"$ComposeFile`" up -d"
-    } elseif ($restoreSucceeded) {
-      $ready = $false
+    if ($LASTEXITCODE -eq 0) {
+      $restartOk = $true
       for ($i = 0; $i -lt 30; $i++) {
         try {
           $resp = Invoke-RestMethod -Uri $ReadinessUrl -TimeoutSec 3
           if ($resp.ready -eq $true) {
-            $ready = $true
+            $readyOk = $true
             break
           }
         } catch {
           Start-Sleep -Seconds 1
         }
       }
-      if (-not $ready) {
-        throw "READINESS_CHECK_FAILED: Service restarted, but '$ReadinessUrl' did not report ready=true within 30s."
+    }
+
+    if ($null -ne $operationErr) {
+      if ($readyOk) {
+        Write-Warning "[Creator OS] Restore failed, but service '$ServiceName' was restarted and is READY ($ReadinessUrl returned ready: true)."
+      } elseif ($restartOk) {
+        Write-Warning "[Creator OS] Restore failed AND service '$ServiceName' restarted but did NOT report ready=true at '$ReadinessUrl' within 30s. Check logs: docker compose -f `"$ComposeFile`" logs --tail=50 $ServiceName"
+      } else {
+        Write-Warning "[Creator OS] Restore failed AND automatic restart of '$ServiceName' failed. Manual recovery: docker compose -f `"$ComposeFile`" up -d"
+      }
+    } else {
+      if (-not $restartOk) {
+        throw "SERVICE_RESTART_FAILED: Restore succeeded, but restarting '$ServiceName' failed. Manual recovery: docker compose -f `"$ComposeFile`" up -d"
+      }
+      if (-not $readyOk) {
+        throw "READINESS_CHECK_FAILED: Restore succeeded and '$ServiceName' restarted, but '$ReadinessUrl' did not report ready=true within 30s. Manual recovery: docker compose -f `"$ComposeFile`" logs --tail=50 $ServiceName"
       }
       Write-Host 'Readiness Status   : READY (ready: true)'
     }
   }
+}
+
+if ($null -ne $operationErr) {
+  throw $operationErr
 }

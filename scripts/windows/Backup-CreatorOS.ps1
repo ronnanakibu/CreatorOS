@@ -15,7 +15,8 @@ param(
   [string]$ComposeFile = '',
   [string]$ServiceName = 'creator-os',
   [string]$VolumeName = 'creator_os_data',
-  [string]$ImageName = 'creator-os:2.4-personal'
+  [string]$ImageName = 'creator-os:2.4-personal',
+  [string]$ReadinessUrl = 'http://127.0.0.1:8080/readyz'
 )
 
 Set-StrictMode -Version Latest
@@ -75,6 +76,8 @@ if ($wasRunning) {
   }
 }
 
+$operationErr = $null
+
 try {
   Write-Host "[Creator OS] Creating backup from volume '$VolumeName' into '$BackupRootResolved'..."
   $backupJson = docker run --rm `
@@ -118,12 +121,50 @@ try {
   }
   Write-Host 'NOTE: Backups do NOT include .env.production. Keep SESSION_SECRET and TOKEN_ENCRYPTION_KEYS backed up separately in a password manager or encrypted offline storage.'
 }
+catch {
+  $operationErr = $_
+}
 finally {
   if ($wasRunning) {
     Write-Host "[Creator OS] Restarting service '$ServiceName'..."
+    $restartOk = $false
+    $readyOk = $false
     docker compose -f $ComposeFile start $ServiceName | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-      Write-Warning "Failed to restart '$ServiceName' automatically. Run: docker compose -f `"$ComposeFile`" up -d"
+    if ($LASTEXITCODE -eq 0) {
+      $restartOk = $true
+      for ($i = 0; $i -lt 30; $i++) {
+        try {
+          $resp = Invoke-RestMethod -Uri $ReadinessUrl -TimeoutSec 3
+          if ($resp.ready -eq $true) {
+            $readyOk = $true
+            break
+          }
+        } catch {
+          Start-Sleep -Seconds 1
+        }
+      }
+    }
+
+    if ($null -ne $operationErr) {
+      if ($readyOk) {
+        Write-Warning "[Creator OS] Backup failed, but service '$ServiceName' was restarted and is READY ($ReadinessUrl returned ready: true)."
+      } elseif ($restartOk) {
+        Write-Warning "[Creator OS] Backup failed AND service '$ServiceName' restarted but did NOT report ready=true at '$ReadinessUrl' within 30s. Check logs: docker compose -f `"$ComposeFile`" logs --tail=50 $ServiceName"
+      } else {
+        Write-Warning "[Creator OS] Backup failed AND automatic restart of '$ServiceName' failed. Manual recovery: docker compose -f `"$ComposeFile`" up -d"
+      }
+    } else {
+      if (-not $restartOk) {
+        throw "SERVICE_RESTART_FAILED: Backup succeeded, but restarting '$ServiceName' failed. Manual recovery: docker compose -f `"$ComposeFile`" up -d"
+      }
+      if (-not $readyOk) {
+        throw "READINESS_CHECK_FAILED: Backup succeeded and '$ServiceName' restarted, but '$ReadinessUrl' did not report ready=true within 30s. Manual recovery: docker compose -f `"$ComposeFile`" logs --tail=50 $ServiceName"
+      }
+      Write-Host 'Readiness Status : READY (ready: true)'
     }
   }
+}
+
+if ($null -ne $operationErr) {
+  throw $operationErr
 }

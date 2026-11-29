@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { getDataDir } from '../server/services/storage';
+import { verifyFullInstanceBackup } from './restore';
 
 export interface FullBackupMediaEntry {
   relPath: string;
@@ -39,8 +40,33 @@ function sha256File(filePath: string): Promise<string> {
   });
 }
 
+function validateStorageRoot(dataDir: string, srcStorageDir: string): void {
+  if (!fs.existsSync(srcStorageDir)) return;
+  const rootLstat = fs.lstatSync(srcStorageDir);
+  if (rootLstat.isSymbolicLink()) {
+    throw new Error(`SYMLINK_IN_STORAGE_BLOCKED: Refusing to follow symlinked storage root at ${srcStorageDir}`);
+  }
+  if (!rootLstat.isDirectory()) {
+    throw new Error(`INVALID_STORAGE_ROOT: Expected directory at ${srcStorageDir}`);
+  }
+  const realDataDir = fs.realpathSync(dataDir);
+  const realStorageDir = fs.realpathSync(srcStorageDir);
+  if (realStorageDir !== realDataDir && !realStorageDir.startsWith(realDataDir + path.sep)) {
+    throw new Error(`STORAGE_BOUNDARY_VIOLATION: Storage root resolves outside DATA_DIR: ${srcStorageDir}`);
+  }
+}
+
 function walkFilesSafely(rootDir: string, currentDir: string = rootDir, acc: string[] = []): string[] {
   if (!fs.existsSync(currentDir)) return acc;
+  if (currentDir === rootDir) {
+    const rootLstat = fs.lstatSync(rootDir);
+    if (rootLstat.isSymbolicLink()) {
+      throw new Error(`SYMLINK_IN_STORAGE_BLOCKED: Refusing to follow symlinked storage root at ${rootDir}`);
+    }
+    if (!rootLstat.isDirectory()) {
+      throw new Error(`INVALID_STORAGE_ROOT: Expected directory at ${rootDir}`);
+    }
+  }
   const realRoot = fs.realpathSync(rootDir);
   const entries = fs.readdirSync(currentDir, { withFileTypes: true });
   for (const entry of entries) {
@@ -145,6 +171,7 @@ export async function createFullInstanceBackup(options: {
 
     // 2. Copy all private storage media files and compute SHA-256 per file
     const srcStorageDir = path.join(dataDir, 'storage');
+    validateStorageRoot(dataDir, srcStorageDir);
     const destStorageDir = path.join(stagingDir, 'storage');
     const mediaFiles: FullBackupMediaEntry[] = [];
     let totalMediaBytes = 0;
@@ -206,22 +233,38 @@ export async function createFullInstanceBackup(options: {
       // ignore
     }
 
-    // 5. Non-destructive retention pruning (always keep at least 1 verified good backup)
+    // 5. Verify newly generated backup integrity BEFORE pruning any older backups
+    await verifyFullInstanceBackup(finalDir);
+
+    // 6. Non-destructive retention pruning (only count complete backups with valid manifest; never prune finalDir or leave < 1)
     const effectiveRetention = Math.max(1, retentionCount);
     const prunedBackups: string[] = [];
     const existingDirs = fs
       .readdirSync(backupRoot, { withFileTypes: true })
       .filter((d) => d.isDirectory() && d.name.startsWith('creator-os-backup-'))
-      .map((d) => ({
-        name: d.name,
-        fullPath: path.join(backupRoot, d.name),
-        hasManifest: fs.existsSync(path.join(backupRoot, d.name, 'manifest.json')),
-      }))
-      .filter((d) => d.hasManifest)
+      .map((d) => {
+        const fullPath = path.join(backupRoot, d.name);
+        const manifestFile = path.join(fullPath, 'manifest.json');
+        let hasValidManifest = false;
+        if (fs.existsSync(manifestFile)) {
+          try {
+            const parsed = JSON.parse(fs.readFileSync(manifestFile, 'utf8')) as { formatVersion?: number };
+            hasValidManifest = parsed?.formatVersion === 1;
+          } catch {
+            hasValidManifest = false;
+          }
+        }
+        return {
+          name: d.name,
+          fullPath,
+          hasValidManifest,
+        };
+      })
+      .filter((d) => d.hasValidManifest)
       .sort((a, b) => b.name.localeCompare(a.name));
 
     if (existingDirs.length > effectiveRetention) {
-      const toRemove = existingDirs.slice(effectiveRetention);
+      const toRemove = existingDirs.slice(effectiveRetention).filter((d) => d.fullPath !== finalDir);
       for (const old of toRemove) {
         fs.rmSync(old.fullPath, { recursive: true, force: true });
         prunedBackups.push(old.name);
