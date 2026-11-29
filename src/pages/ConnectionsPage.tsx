@@ -214,11 +214,28 @@ export function ConnectionsPage() {
                       </div>
                       <p className="text-xs text-[#A0AAB7]">
                         {platform.accountHandle
-                          ? `Connected account: ${platform.accountHandle} (${platform.accountType || 'CHANNEL'})`
-                          : platform.serverCredentialsConfigured
-                            ? 'Server OAuth app configured. Ready for owner OAuth authorization.'
-                            : 'Needs developer configuration on the server. Manual Upload remains fully usable.'}
+                          ? `Connected account: ${platform.accountHandle} (${
+                              platform.accountType === 'UNKNOWN'
+                                ? 'Unknown / Verification Required'
+                                : platform.accountType === 'PERSONAL'
+                                  ? 'Personal (Unsupported)'
+                                  : platform.accountType === 'PROFESSIONAL'
+                                    ? 'Professional Account (type not returned by Meta)'
+                                    : platform.accountType === 'PROFESSIONAL_CREATOR'
+                                      ? 'Professional Creator'
+                                      : platform.accountType === 'PROFESSIONAL_BUSINESS'
+                                        ? 'Professional Business'
+                                        : platform.accountType || 'CHANNEL'
+                            })`
+                          : platform.accountType === 'UNKNOWN' && platform.connectionStatus === 'CAPABILITY_UNAVAILABLE'
+                            ? 'Account verification status: Unknown / Verification Required. Reconnect via Facebook Login and select a linked Professional account.'
+                            : platform.serverCredentialsConfigured
+                              ? 'Server OAuth app configured. Ready for owner OAuth authorization.'
+                              : 'Needs developer configuration on the server. Manual Upload remains fully usable.'}
                         {platform.graphApiVersion ? ` · Meta Graph ${platform.graphApiVersion}` : ''}
+                        {platform.platform === 'instagram'
+                          ? ` · App Review: ${platform.appAudited ? 'externally configured / verified' : 'unverified / external'}`
+                          : ''}
                         {platform.platform === 'tiktok'
                           ? ` · Direct Post: ${platform.directPostEnabled ? 'ready' : 'locked'} · Inbox Upload: ${platform.inboxUploadEnabled ? 'ready' : 'locked'}`
                           : ''}

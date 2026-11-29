@@ -14,7 +14,7 @@
     "bootstrap:owner": "tsx scripts/bootstrap-owner.ts",
     "backup": "tsx scripts/backup.ts",
     "restore": "tsx scripts/restore.ts",
-    "test": "tsx --test server/services/domainLogic.test.ts server/api.integration.test.ts server/v22.production.test.ts server/v23.remediation.test.ts server/v24.personalProduction.test.ts server/v24.splitDeployment.test.ts"
+    "test": "tsx --test server/services/domainLogic.test.ts server/api.integration.test.ts server/v22.production.test.ts server/v23.remediation.test.ts server/v24.personalProduction.test.ts server/v24.splitDeployment.test.ts server/v24.instagramDiscovery.test.ts"
   },
   "overrides": {
     "minimatch": "^11.0.1"

@@ -1,9 +1,10 @@
-import type {
-  CapabilityEntry,
-  IntegrationStatus,
-  PlatformIntegrationSnapshot,
-  PlatformKey,
-  SocialConnectionRecord,
+import {
+  isInstagramProfessionalAccountType,
+  type CapabilityEntry,
+  type IntegrationStatus,
+  type PlatformIntegrationSnapshot,
+  type PlatformKey,
+  type SocialConnectionRecord,
 } from '../../shared/domain';
 
 export const DEFAULT_META_GRAPH_API_VERSION = 'v22.0';
@@ -119,22 +120,39 @@ export function getPlatformIntegrationsSnapshot(
   // 2. Instagram Reels (Professional accounts only)
   const igConfigured = isPlatformServerConfigured('instagram');
   const igConn = byPlatform.get('instagram') || null;
-  const igConnected = Boolean(igConn && igConn.status === 'CONNECTED');
-  const igProfessional =
-    igConn?.accountType === 'PROFESSIONAL_CREATOR' || igConn?.accountType === 'PROFESSIONAL_BUSINESS';
+  const igHasVerifiedIdentity = Boolean(
+    igConn &&
+      igConn.accountId !== 'ig_unverified_account' &&
+      igConn.accountHandle !== '@instagram-unverified'
+  );
+  const igConnected = Boolean(igConn && igConn.status === 'CONNECTED' && igHasVerifiedIdentity);
+  const igProfessional = isInstagramProfessionalAccountType(igConn?.accountType);
+  const igConfirmedPersonal = igConn?.accountType === 'PERSONAL';
   const igScopes = igConn?.grantedScopes || [];
   const igPublishReady =
     igConfigured &&
     igConnected &&
     igProfessional &&
-    hasScopes(igScopes, ['instagram_basic', 'instagram_content_publish']);
+    hasScopes(igScopes, ['pages_show_list', 'instagram_basic', 'instagram_content_publish']);
   const igInsightsReady =
-    igConfigured && igConnected && igProfessional && hasScopes(igScopes, ['instagram_manage_insights']);
+    igConfigured &&
+    igConnected &&
+    igProfessional &&
+    hasScopes(igScopes, ['pages_show_list', 'instagram_basic', 'instagram_manage_insights']);
   const igCommentsReady =
-    igConfigured && igConnected && igProfessional && hasScopes(igScopes, ['instagram_manage_comments']);
+    igConfigured &&
+    igConnected &&
+    igProfessional &&
+    hasScopes(igScopes, [
+      'pages_show_list',
+      'pages_read_engagement',
+      'instagram_basic',
+      'instagram_manage_comments',
+    ]);
+  const igAppAudited = Boolean(igConn?.appAudited || process.env.META_APP_AUDITED === 'true');
 
   const igStatus: IntegrationStatus = igConn
-    ? !igProfessional && igConnected
+    ? !igHasVerifiedIdentity || (!igProfessional && igConnected)
       ? 'CAPABILITY_UNAVAILABLE'
       : igConn.status
     : igConfigured
@@ -266,17 +284,17 @@ export function getPlatformIntegrationsSnapshot(
       directPostEnabled: igPublishReady,
       inboxUploadEnabled: false,
       graphApiVersion: metaGraphVersion,
-      accountHandle: igConn?.accountHandle || null,
-      accountType: igConn?.accountType || null,
+      accountHandle: igHasVerifiedIdentity ? igConn?.accountHandle || null : null,
+      accountType: igHasVerifiedIdentity ? igConn?.accountType || null : 'UNKNOWN',
       grantedScopes: igScopes,
-      appAudited: Boolean(igConn?.appAudited),
+      appAudited: igAppAudited,
       callbackUrl: getPlatformOAuthCallbackUrl('instagram', requestOrigin),
       lastVerifiedAt: igConn?.lastVerifiedAt || now,
       prerequisites: [
         'Connect an eligible Instagram Professional (Creator or Business) account linked to a Facebook Page — Personal accounts are unsupported.',
         `Configure Meta App server secrets (META_APP_ID, META_APP_SECRET) targeting Graph API ${metaGraphVersion}.`,
         `Register exact redirect URI: ${getPlatformOAuthCallbackUrl('instagram', requestOrigin)}`,
-        'Complete Meta App Review for pages_show_list, instagram_basic, instagram_content_publish, instagram_manage_insights, and instagram_manage_comments.',
+        'Complete Meta App Review for pages_show_list, pages_read_engagement, instagram_basic, instagram_content_publish, instagram_manage_insights, and instagram_manage_comments.',
       ],
       capabilities: [
         buildCapability(
@@ -295,9 +313,13 @@ export function getPlatformIntegrationsSnapshot(
             requiredScopes: ['pages_show_list', 'instagram_basic', 'instagram_content_publish'],
             explanation: igPublishReady
               ? `Two-step container upload, status polling until FINISHED, and permalink lookup enabled (Meta Graph ${metaGraphVersion}).`
-              : !igProfessional && igConnected
-                ? `Connected account (${igConn?.accountType || 'UNKNOWN'}) is not verified as Professional Creator/Business.`
-                : 'Requires META_APP_ID/SECRET, linked Professional account, and approved instagram_content_publish permission.',
+              : !igHasVerifiedIdentity && igConn
+                ? 'Account identity is Unknown / Verification Required. Reconnect via Facebook Login and select an Instagram Professional account linked to a Facebook Page.'
+                : igConfirmedPersonal && igConnected
+                  ? 'Confirmed Personal account is unsupported for Reels publishing via Instagram Graph API. Convert to Professional Creator or Business and link to a Facebook Page.'
+                  : !igProfessional && igConnected
+                    ? `Account verification status is Unknown / Verification Required (${igConn?.accountType || 'UNKNOWN'}).`
+                    : `Missing required Meta permissions: ${['pages_show_list', 'instagram_basic', 'instagram_content_publish'].filter((s) => !igScopes.includes(s)).join(', ')}.`,
             fallbackAction: 'Export Manual Upload ZIP package and publish via Instagram or Meta Business Suite.',
           },
           igConn?.lastVerifiedAt || now
@@ -315,10 +337,16 @@ export function getPlatformIntegrationsSnapshot(
                   : igInsightsReady
                     ? 'supported'
                     : 'app_review_required',
-            requiredScopes: ['instagram_manage_insights'],
+            requiredScopes: ['pages_show_list', 'instagram_basic', 'instagram_manage_insights'],
             explanation: igInsightsReady
               ? 'Official Insights sync enabled for connected Professional account.'
-              : 'Requires Professional account and Meta App Review for instagram_manage_insights.',
+              : !igHasVerifiedIdentity && igConn
+                ? 'Account identity is Unknown / Verification Required. Reconnect via Facebook Login.'
+                : igConfirmedPersonal && igConnected
+                  ? 'Confirmed Personal account is unsupported for Instagram Graph Insights.'
+                  : !igProfessional && igConnected
+                    ? `Account verification status is Unknown / Verification Required (${igConn?.accountType || 'UNKNOWN'}).`
+                    : `Missing required Meta permissions: ${['pages_show_list', 'instagram_basic', 'instagram_manage_insights'].filter((s) => !igScopes.includes(s)).join(', ')}.`,
             fallbackAction: 'Import manual CSV/JSON exports or view Instagram Professional Dashboard.',
           },
           igConn?.lastVerifiedAt || now
@@ -336,10 +364,16 @@ export function getPlatformIntegrationsSnapshot(
                   : igCommentsReady
                     ? 'supported'
                     : 'app_review_required',
-            requiredScopes: ['instagram_manage_comments'],
+            requiredScopes: ['pages_show_list', 'pages_read_engagement', 'instagram_basic', 'instagram_manage_comments'],
             explanation: igCommentsReady
               ? 'Official Instagram comment inbox and provider-confirmed replies enabled.'
-              : 'Requires Professional account and Meta App Review for instagram_manage_comments.',
+              : !igHasVerifiedIdentity && igConn
+                ? 'Account identity is Unknown / Verification Required. Reconnect via Facebook Login.'
+                : igConfirmedPersonal && igConnected
+                  ? 'Confirmed Personal account is unsupported for Instagram comment moderation.'
+                  : !igProfessional && igConnected
+                    ? `Account verification status is Unknown / Verification Required (${igConn?.accountType || 'UNKNOWN'}).`
+                    : `Missing required Meta permissions: ${['pages_show_list', 'pages_read_engagement', 'instagram_basic', 'instagram_manage_comments'].filter((s) => !igScopes.includes(s)).join(', ')}.`,
             fallbackAction: 'Save local draft and manage comments natively inside Instagram.',
           },
           igConn?.lastVerifiedAt || now

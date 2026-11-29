@@ -464,6 +464,23 @@ export interface EncryptedTokenEnvelope {
   keyVersion: number;
 }
 
+export type SocialAccountType =
+  | 'CHANNEL'
+  | 'PROFESSIONAL'
+  | 'PROFESSIONAL_CREATOR'
+  | 'PROFESSIONAL_BUSINESS'
+  | 'PERSONAL'
+  | 'CREATOR'
+  | 'UNKNOWN';
+
+export function isInstagramProfessionalAccountType(accountType?: string | null): boolean {
+  return (
+    accountType === 'PROFESSIONAL' ||
+    accountType === 'PROFESSIONAL_CREATOR' ||
+    accountType === 'PROFESSIONAL_BUSINESS'
+  );
+}
+
 export interface SocialConnectionRecord {
   id: string;
   workspaceId: string;
@@ -472,7 +489,7 @@ export interface SocialConnectionRecord {
   accountId: string;
   accountHandle: string;
   accountName: string;
-  accountType: 'CHANNEL' | 'PROFESSIONAL_CREATOR' | 'PROFESSIONAL_BUSINESS' | 'PERSONAL' | 'CREATOR' | 'UNKNOWN';
+  accountType: SocialAccountType;
   grantedScopes: string[];
   appAudited: boolean;
   encryptedAccessToken: EncryptedTokenEnvelope;

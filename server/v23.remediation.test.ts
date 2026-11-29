@@ -196,6 +196,7 @@ const v23MockTransport: HttpTransport = async (url, init) => {
         { permission: 'instagram_manage_insights', status: 'granted' },
         { permission: 'instagram_manage_comments', status: 'granted' },
         { permission: 'pages_show_list', status: 'granted' },
+        { permission: 'pages_read_engagement', status: 'granted' },
       ],
     });
   }
