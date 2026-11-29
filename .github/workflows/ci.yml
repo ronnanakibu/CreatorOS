@@ -112,7 +112,8 @@ jobs:
 
           # 5. Verify /app/.data is writable by UID 1001 and check logs for permission errors
           docker exec "$C1" sh -c 'test -d /app/.data && touch /app/.data/.ci-persistence-marker && ls -ld /app/.data'
-          if docker logs "$C1" 2>&1 | grep -iE 'EACCES|EPERM|permission denied'; then
+          docker logs "$C1" > /tmp/c1.log 2>&1
+          if grep -iE 'EACCES|EPERM|permission denied' /tmp/c1.log; then
             echo "Permission error detected in container logs"
             exit 1
           fi
@@ -126,8 +127,9 @@ jobs:
           echo "Graceful SIGTERM stop elapsed=${ELAPSED}s, exitCode=${EXIT_CODE}"
           [ "$EXIT_CODE" = "0" ]
           [ "$ELAPSED" -lt 30 ]
-          docker logs "$C1" 2>&1 | grep -q 'server_shutting_down'
-          docker logs "$C1" 2>&1 | grep -q 'server_shutdown_complete'
+          docker logs "$C1" > /tmp/c1-stop.log 2>&1
+          grep -q 'server_shutting_down' /tmp/c1-stop.log
+          grep -q 'server_shutdown_complete' /tmp/c1-stop.log
 
           # Remove first container while keeping the disposable volume
           docker rm "$C1" >/dev/null
@@ -309,4 +311,4 @@ jobs:
         run: |
           docker rm -f "creator-os-ci-test-1-${GITHUB_RUN_ID}" "creator-os-ci-test-2-${GITHUB_RUN_ID}" "creator-os-compose-ci-${GITHUB_RUN_ID}" 2>/dev/null || true
           docker volume rm "creator_os_ci_test_vol_${GITHUB_RUN_ID}" "creator_os_compose_ci_vol_${GITHUB_RUN_ID}" "creator_os_backup_ci_vol_${GITHUB_RUN_ID}" 2>/dev/null || true
-          rm -rf .env.production "/tmp/compose.ci-override.${GITHUB_RUN_ID}.yaml" /tmp/compose-resolved.yaml /tmp/hz.json /tmp/rz.json /tmp/compose-hz.json /tmp/compose-rz.json "/tmp/ci-backups-${GITHUB_RUN_ID}" "/tmp/ci-restore-${GITHUB_RUN_ID}"
+          rm -rf .env.production "/tmp/compose.ci-override.${GITHUB_RUN_ID}.yaml" /tmp/compose-resolved.yaml /tmp/hz.json /tmp/rz.json /tmp/compose-hz.json /tmp/compose-rz.json /tmp/c1.log /tmp/c1-stop.log "/tmp/ci-backups-${GITHUB_RUN_ID}" "/tmp/ci-restore-${GITHUB_RUN_ID}"
