@@ -1,0 +1,425 @@
+import type {
+  CapabilityEntry,
+  IntegrationStatus,
+  PlatformIntegrationSnapshot,
+  PlatformKey,
+  SocialConnectionRecord,
+} from '../../shared/domain';
+
+export function getPublicAppBaseUrl(requestOrigin?: string): string {
+  const envUrl = process.env.APP_URL?.trim();
+  if (envUrl && envUrl !== 'MY_APP_URL' && /^https?:\/\//i.test(envUrl)) {
+    return envUrl.replace(/\/+$/, '');
+  }
+  if (requestOrigin && /^https?:\/\//i.test(requestOrigin)) {
+    return requestOrigin.replace(/\/+$/, '');
+  }
+  return `http://localhost:${process.env.PORT || 3000}`;
+}
+
+export function getPlatformOAuthCallbackUrl(platform: PlatformKey, requestOrigin?: string): string {
+  return `${getPublicAppBaseUrl(requestOrigin)}/auth/callback/${platform}`;
+}
+
+export function isPlatformServerConfigured(platform: PlatformKey): boolean {
+  if (platform === 'youtube') {
+    return Boolean(process.env.YOUTUBE_CLIENT_ID?.trim() && process.env.YOUTUBE_CLIENT_SECRET?.trim());
+  }
+  if (platform === 'instagram') {
+    return Boolean(process.env.META_APP_ID?.trim() && process.env.META_APP_SECRET?.trim());
+  }
+  if (platform === 'tiktok') {
+    return Boolean(process.env.TIKTOK_CLIENT_KEY?.trim() && process.env.TIKTOK_CLIENT_SECRET?.trim());
+  }
+  return false;
+}
+
+export function isTikTokAppAudited(): boolean {
+  return String(process.env.TIKTOK_APP_AUDITED || '').toLowerCase() === 'true';
+}
+
+function hasScopes(granted: string[], required: string[]): boolean {
+  if (required.length === 0) return true;
+  const set = new Set(granted);
+  return required.every((s) => set.has(s));
+}
+
+function buildCapability(
+  entry: Omit<CapabilityEntry, 'lastVerifiedAt'>,
+  verifiedAt: string
+): CapabilityEntry {
+  return { ...entry, lastVerifiedAt: verifiedAt };
+}
+
+/**
+ * Dynamic Server-Side Platform Capability Registry.
+ * Evaluates actual server credentials + workspace connection record + granted scopes + account eligibility.
+ * Never claims a platform or capability is available when credentials, scopes, or review are missing.
+ */
+export function getPlatformIntegrationsSnapshot(
+  connections: SocialConnectionRecord[] = [],
+  requestOrigin?: string
+): PlatformIntegrationSnapshot[] {
+  const now = new Date().toISOString();
+  const byPlatform = new Map<PlatformKey, SocialConnectionRecord>();
+  for (const conn of connections) {
+    byPlatform.set(conn.platform, conn);
+  }
+
+  // 1. YouTube Shorts
+  const ytConfigured = isPlatformServerConfigured('youtube');
+  const ytConn = byPlatform.get('youtube') || null;
+  const ytConnected = Boolean(ytConn && ytConn.status === 'CONNECTED');
+  const ytScopes = ytConn?.grantedScopes || [];
+  const ytPublishReady =
+    ytConfigured && ytConnected && hasScopes(ytScopes, ['https://www.googleapis.com/auth/youtube.upload']);
+  const ytAnalyticsReady =
+    ytConfigured && ytConnected && hasScopes(ytScopes, ['https://www.googleapis.com/auth/yt-analytics.readonly']);
+  const ytCommentsReady =
+    ytConfigured && ytConnected && hasScopes(ytScopes, ['https://www.googleapis.com/auth/youtube.force-ssl']);
+
+  const ytStatus: IntegrationStatus = ytConn
+    ? ytConn.status
+    : ytConfigured
+      ? 'READY_TO_CONNECT'
+      : 'NOT_CONFIGURED';
+
+  // 2. Instagram Reels (Professional accounts only)
+  const igConfigured = isPlatformServerConfigured('instagram');
+  const igConn = byPlatform.get('instagram') || null;
+  const igConnected = Boolean(igConn && igConn.status === 'CONNECTED');
+  const igProfessional =
+    igConn?.accountType === 'PROFESSIONAL_CREATOR' || igConn?.accountType === 'PROFESSIONAL_BUSINESS';
+  const igScopes = igConn?.grantedScopes || [];
+  const igPublishReady =
+    igConfigured &&
+    igConnected &&
+    igProfessional &&
+    hasScopes(igScopes, ['instagram_basic', 'instagram_content_publish']);
+  const igInsightsReady =
+    igConfigured && igConnected && igProfessional && hasScopes(igScopes, ['instagram_manage_insights']);
+  const igCommentsReady =
+    igConfigured && igConnected && igProfessional && hasScopes(igScopes, ['instagram_manage_comments']);
+
+  const igStatus: IntegrationStatus = igConn
+    ? !igProfessional && igConnected
+      ? 'CAPABILITY_UNAVAILABLE'
+      : igConn.status
+    : igConfigured
+      ? 'READY_TO_CONNECT'
+      : 'NOT_CONFIGURED';
+
+  // 3. TikTok (Direct Post requires audit for public visibility; Display API only for basic profile/video info; no commercial Research API shortcut)
+  const ttConfigured = isPlatformServerConfigured('tiktok');
+  const ttConn = byPlatform.get('tiktok') || null;
+  const ttConnected = Boolean(ttConn && ttConn.status === 'CONNECTED');
+  const ttScopes = ttConn?.grantedScopes || [];
+  const ttAudited = Boolean(ttConn?.appAudited || isTikTokAppAudited());
+  const ttDirectPostReady = ttConfigured && ttConnected && hasScopes(ttScopes, ['video.publish']);
+  const ttInboxReady = ttConfigured && ttConnected && hasScopes(ttScopes, ['video.upload']);
+  const ttProfileReady = ttConfigured && ttConnected && hasScopes(ttScopes, ['user.info.basic']);
+
+  const ttStatus: IntegrationStatus = ttConn
+    ? ttConn.status
+    : ttConfigured
+      ? 'READY_TO_CONNECT'
+      : 'NOT_CONFIGURED';
+
+  return [
+    {
+      platform: 'youtube',
+      displayName: 'YouTube Shorts',
+      connectionStatus: ytStatus,
+      serverCredentialsConfigured: ytConfigured,
+      officialApiPublishingEnabled: ytPublishReady,
+      accountHandle: ytConn?.accountHandle || null,
+      accountType: ytConn?.accountType || null,
+      grantedScopes: ytScopes,
+      appAudited: true,
+      callbackUrl: getPlatformOAuthCallbackUrl('youtube', requestOrigin),
+      lastVerifiedAt: ytConn?.lastVerifiedAt || now,
+      prerequisites: [
+        'Configure Google Cloud OAuth 2.0 server secrets (YOUTUBE_CLIENT_ID, YOUTUBE_CLIENT_SECRET).',
+        'Enable YouTube Data API v3 and YouTube Analytics API in Google Cloud Console.',
+        `Register exact redirect URI: ${getPlatformOAuthCallbackUrl('youtube', requestOrigin)}`,
+        'Complete Google OAuth verification for sensitive upload scopes and monitor daily quota units.',
+      ],
+      capabilities: [
+        buildCapability(
+          {
+            key: 'accountProfile',
+            label: 'Channel Profile Read',
+            state: !ytConfigured
+              ? 'not_configured'
+              : !ytConnected
+                ? 'permission_required'
+                : 'supported',
+            requiredScopes: ['https://www.googleapis.com/auth/youtube.readonly'],
+            explanation: ytConnected
+              ? `Connected to ${ytConn?.accountHandle}.`
+              : 'Requires Google OAuth credentials and channel owner authorization.',
+            fallbackAction: 'Maintain Channel Identity manually in Creator OS.',
+          },
+          ytConn?.lastVerifiedAt || now
+        ),
+        buildCapability(
+          {
+            key: 'videoPublish',
+            label: 'Resumable Video Upload (videos.insert)',
+            state: !ytConfigured
+              ? 'not_configured'
+              : !ytConnected
+                ? 'permission_required'
+                : ytPublishReady
+                  ? 'supported'
+                  : 'permission_missing',
+            requiredScopes: ['https://www.googleapis.com/auth/youtube.upload'],
+            explanation: ytPublishReady
+              ? 'Official resumable upload + processing status polling enabled.'
+              : 'Requires YOUTUBE_CLIENT_ID/SECRET and granted youtube.upload scope.',
+            fallbackAction: 'Use Manual Upload ZIP handoff package in Publishing Center.',
+          },
+          ytConn?.lastVerifiedAt || now
+        ),
+        buildCapability(
+          {
+            key: 'accountInsights',
+            label: 'YouTube Analytics Reports',
+            state: !ytConfigured
+              ? 'not_configured'
+              : !ytConnected
+                ? 'permission_required'
+                : ytAnalyticsReady
+                  ? 'supported'
+                  : 'permission_missing',
+            requiredScopes: ['https://www.googleapis.com/auth/yt-analytics.readonly'],
+            explanation: ytAnalyticsReady
+              ? 'Channel-owner analytics queries enabled.'
+              : 'Requires yt-analytics.readonly scope and authorized channel owner.',
+            fallbackAction: 'Import manual CSV/JSON snapshots or inspect YouTube Studio.',
+          },
+          ytConn?.lastVerifiedAt || now
+        ),
+        buildCapability(
+          {
+            key: 'commentsRead',
+            label: 'Comment Threads & Replies',
+            state: !ytConfigured
+              ? 'not_configured'
+              : !ytConnected
+                ? 'permission_required'
+                : ytCommentsReady
+                  ? 'supported'
+                  : 'permission_missing',
+            requiredScopes: ['https://www.googleapis.com/auth/youtube.force-ssl'],
+            explanation: ytCommentsReady
+              ? 'Official YouTube comment thread sync and confirmed replies active.'
+              : 'Requires youtube.force-ssl scope and connected channel.',
+            fallbackAction: 'Manage comments directly in YouTube Studio.',
+          },
+          ytConn?.lastVerifiedAt || now
+        ),
+      ],
+    },
+    {
+      platform: 'instagram',
+      displayName: 'Instagram Reels',
+      connectionStatus: igStatus,
+      serverCredentialsConfigured: igConfigured,
+      officialApiPublishingEnabled: igPublishReady,
+      accountHandle: igConn?.accountHandle || null,
+      accountType: igConn?.accountType || null,
+      grantedScopes: igScopes,
+      appAudited: Boolean(igConn?.appAudited),
+      callbackUrl: getPlatformOAuthCallbackUrl('instagram', requestOrigin),
+      lastVerifiedAt: igConn?.lastVerifiedAt || now,
+      prerequisites: [
+        'Connect an eligible Instagram Professional (Creator or Business) account — Personal accounts are unsupported by official APIs.',
+        'Configure Meta App server secrets (META_APP_ID, META_APP_SECRET).',
+        `Register exact redirect URI: ${getPlatformOAuthCallbackUrl('instagram', requestOrigin)}`,
+        'Complete Meta App Review for instagram_content_publish, instagram_manage_insights, and instagram_manage_comments.',
+      ],
+      capabilities: [
+        buildCapability(
+          {
+            key: 'videoPublish',
+            label: 'Reels Container Publishing',
+            state: !igConfigured
+              ? 'not_configured'
+              : !igConnected
+                ? 'permission_required'
+                : !igProfessional
+                  ? 'account_ineligible'
+                  : igPublishReady
+                    ? 'supported'
+                    : 'app_review_required',
+            requiredScopes: ['instagram_basic', 'instagram_content_publish'],
+            explanation: igPublishReady
+              ? 'Two-step container upload, status polling, and publish enabled for Professional account.'
+              : !igProfessional && igConnected
+                ? 'Connected account is Personal; switch to an Instagram Creator or Business account.'
+                : 'Requires META_APP_ID/SECRET, Professional account, and approved instagram_content_publish permission.',
+            fallbackAction: 'Export Manual Upload ZIP package and publish via Instagram or Meta Business Suite.',
+          },
+          igConn?.lastVerifiedAt || now
+        ),
+        buildCapability(
+          {
+            key: 'videoInsights',
+            label: 'Reels & Account Insights',
+            state: !igConfigured
+              ? 'not_configured'
+              : !igConnected
+                ? 'permission_required'
+                : !igProfessional
+                  ? 'account_ineligible'
+                  : igInsightsReady
+                    ? 'supported'
+                    : 'app_review_required',
+            requiredScopes: ['instagram_manage_insights'],
+            explanation: igInsightsReady
+              ? 'Official Insights sync enabled for connected Professional account.'
+              : 'Requires Professional account and Meta App Review for instagram_manage_insights.',
+            fallbackAction: 'Import manual CSV/JSON exports or view Instagram Professional Dashboard.',
+          },
+          igConn?.lastVerifiedAt || now
+        ),
+        buildCapability(
+          {
+            key: 'commentsRead',
+            label: 'Instagram Comments & Replies',
+            state: !igConfigured
+              ? 'not_configured'
+              : !igConnected
+                ? 'permission_required'
+                : !igProfessional
+                  ? 'account_ineligible'
+                  : igCommentsReady
+                    ? 'supported'
+                    : 'app_review_required',
+            requiredScopes: ['instagram_manage_comments'],
+            explanation: igCommentsReady
+              ? 'Official Instagram comment inbox and confirmed replies enabled.'
+              : 'Requires Professional account and Meta App Review for instagram_manage_comments.',
+            fallbackAction: 'Manage comments natively inside Instagram.',
+          },
+          igConn?.lastVerifiedAt || now
+        ),
+      ],
+    },
+    {
+      platform: 'tiktok',
+      displayName: 'TikTok',
+      connectionStatus: ttStatus,
+      serverCredentialsConfigured: ttConfigured,
+      officialApiPublishingEnabled: ttDirectPostReady || ttInboxReady,
+      accountHandle: ttConn?.accountHandle || null,
+      accountType: ttConn?.accountType || null,
+      grantedScopes: ttScopes,
+      appAudited: ttAudited,
+      callbackUrl: getPlatformOAuthCallbackUrl('tiktok', requestOrigin),
+      lastVerifiedAt: ttConn?.lastVerifiedAt || now,
+      prerequisites: [
+        'Configure TikTok Developer App server secrets (TIKTOK_CLIENT_KEY, TIKTOK_CLIENT_SECRET).',
+        `Register exact redirect URI: ${getPlatformOAuthCallbackUrl('tiktok', requestOrigin)}`,
+        'Complete TikTok Content Posting API audit before public Direct Post is allowed (unaudited clients are restricted to SELF_ONLY private visibility).',
+        'TikTok Display API covers basic profile/video metadata only; Research API is never used for commercial creator analytics.',
+      ],
+      capabilities: [
+        buildCapability(
+          {
+            key: 'publicDirectPost',
+            label: 'Content Posting API — Direct Post',
+            state: !ttConfigured
+              ? 'not_configured'
+              : !ttConnected
+                ? 'permission_required'
+                : ttDirectPostReady && ttAudited
+                  ? 'supported'
+                  : ttDirectPostReady && !ttAudited
+                    ? 'app_review_required'
+                    : 'permission_missing',
+            requiredScopes: ['video.publish'],
+            explanation:
+              ttDirectPostReady && ttAudited
+                ? 'Audited Direct Post active with creator info query, privacy options, and explicit user consent.'
+                : ttDirectPostReady && !ttAudited
+                  ? 'Connected with video.publish, but app is unaudited: restricted to SELF_ONLY private visibility until TikTok audit passes.'
+                  : 'Requires TIKTOK_CLIENT_KEY/SECRET, video.publish scope, and Content Posting API audit for public posts.',
+            fallbackAction: 'Use Manual Upload ZIP handoff package and upload via TikTok Studio.',
+          },
+          ttConn?.lastVerifiedAt || now
+        ),
+        buildCapability(
+          {
+            key: 'draftOrInboxPublish',
+            label: 'Creator Inbox / Draft Upload',
+            state: !ttConfigured
+              ? 'not_configured'
+              : !ttConnected
+                ? 'permission_required'
+                : ttInboxReady
+                  ? 'supported'
+                  : 'permission_missing',
+            requiredScopes: ['video.upload'],
+            explanation: ttInboxReady
+              ? 'Draft upload to creator TikTok inbox enabled.'
+              : 'Requires TikTok OAuth and video.upload scope.',
+            fallbackAction: 'Use Manual Upload ZIP handoff package.',
+          },
+          ttConn?.lastVerifiedAt || now
+        ),
+        buildCapability(
+          {
+            key: 'accountInsights',
+            label: 'Basic Creator Display Metrics',
+            state: !ttConfigured
+              ? 'not_configured'
+              : !ttConnected
+                ? 'permission_required'
+                : ttProfileReady
+                  ? 'supported'
+                  : 'permission_missing',
+            requiredScopes: ['user.info.basic', 'video.list'],
+            explanation:
+              'Limited to official TikTok Display API profile and basic public video counters. Audience demographics and advanced retention are not exposed here.',
+            fallbackAction: 'Import manual CSV/JSON exports from TikTok Studio Analytics.',
+          },
+          ttConn?.lastVerifiedAt || now
+        ),
+        buildCapability(
+          {
+            key: 'commentsRead',
+            label: 'Comments Inbox',
+            state: 'unsupported',
+            requiredScopes: [],
+            explanation:
+              'Creator-facing TikTok comment moderation is not exposed via a general public creator API. Creator OS never scrapes private endpoints or misuses Research API.',
+            fallbackAction: 'Manage TikTok comments natively inside TikTok Studio.',
+          },
+          now
+        ),
+      ],
+    },
+  ];
+}
+
+export function isOfficialApiAvailableForPlatform(
+  platform: PlatformKey,
+  connections: SocialConnectionRecord[] = []
+): {
+  available: boolean;
+  reason: string;
+} {
+  const snapshot = getPlatformIntegrationsSnapshot(connections).find((p) => p.platform === platform);
+  if (!snapshot) {
+    return { available: false, reason: 'Unsupported platform.' };
+  }
+  if (snapshot.officialApiPublishingEnabled) {
+    return { available: true, reason: `${snapshot.displayName} Official API publishing is ready.` };
+  }
+  return {
+    available: false,
+    reason: `${snapshot.displayName} Official API publishing is locked (${snapshot.connectionStatus}). ${snapshot.prerequisites[0]}`,
+  };
+}

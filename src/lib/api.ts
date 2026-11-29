@@ -1,0 +1,157 @@
+export class ApiError extends Error {
+  public readonly status: number;
+  public readonly code: string;
+  public readonly details?: unknown;
+
+  constructor(status: number, code: string, message: string, details?: unknown) {
+    super(message);
+    this.status = status;
+    this.code = code;
+    this.details = details;
+    this.name = 'ApiError';
+  }
+}
+
+// Optional in-memory fallback token alongside durable HttpOnly cookie session.
+// Never stored in localStorage or sessionStorage.
+let memoryAccessToken: string | null = null;
+
+export function setAccessToken(token: string | null): void {
+  memoryAccessToken = token;
+}
+
+export function getAccessToken(): string | null {
+  return memoryAccessToken;
+}
+
+export async function apiRequest<T>(
+  path: string,
+  options: {
+    method?: string;
+    body?: unknown;
+    token?: string | null;
+    headers?: Record<string, string>;
+  } = {}
+): Promise<T> {
+  const token = options.token !== undefined ? options.token : memoryAccessToken;
+  const headers: Record<string, string> = {
+    'X-Requested-With': 'CreatorOS-Web',
+    ...(options.headers || {}),
+  };
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  if (options.body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+  }
+
+  const res = await fetch(`/api/v1${path}`, {
+    method: options.method || 'GET',
+    credentials: 'include',
+    headers,
+    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+  });
+
+  const data = await res.json().catch(() => null);
+  if (!res.ok) {
+    const errObj = data?.error;
+    throw new ApiError(
+      res.status,
+      errObj?.code || 'REQUEST_FAILED',
+      errObj?.message || `Request failed with status ${res.status}`,
+      errObj?.details
+    );
+  }
+  return data as T;
+}
+
+export function uploadAssetWithProgress<T>(
+  workspaceId: string,
+  formData: FormData,
+  onProgress: (percent: number) => void,
+  signal?: AbortSignal
+): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/assets/upload`);
+    xhr.withCredentials = true;
+    xhr.setRequestHeader('X-Requested-With', 'CreatorOS-Web');
+    if (memoryAccessToken) {
+      xhr.setRequestHeader('Authorization', `Bearer ${memoryAccessToken}`);
+    }
+    if (signal) {
+      signal.addEventListener('abort', () => {
+        xhr.abort();
+      });
+    }
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable && event.total > 0) {
+        onProgress(Math.min(100, Math.round((event.loaded / event.total) * 100)));
+      }
+    };
+    xhr.onload = () => {
+      let parsed: any = null;
+      try {
+        parsed = JSON.parse(xhr.responseText);
+      } catch {
+        parsed = null;
+      }
+      if (xhr.status >= 200 && xhr.status < 300) {
+        onProgress(100);
+        resolve(parsed as T);
+      } else {
+        reject(
+          new ApiError(
+            xhr.status,
+            parsed?.error?.code || 'UPLOAD_FAILED',
+            parsed?.error?.message || `Upload failed (${xhr.status})`
+          )
+        );
+      }
+    };
+    xhr.onabort = () => {
+      reject(new ApiError(0, 'UPLOAD_CANCELLED', 'Upload cancelled by user.'));
+    };
+    xhr.onerror = () => {
+      reject(new ApiError(0, 'NETWORK_ERROR', 'Network error while uploading file.'));
+    };
+    xhr.send(formData);
+  });
+}
+
+export async function downloadAuthenticatedBlob(
+  path: string,
+  fallbackFilename: string
+): Promise<void> {
+  const headers: Record<string, string> = {
+    'X-Requested-With': 'CreatorOS-Web',
+  };
+  if (memoryAccessToken) {
+    headers.Authorization = `Bearer ${memoryAccessToken}`;
+  }
+  const res = await fetch(`/api/v1${path}`, {
+    credentials: 'include',
+    headers,
+  });
+  if (!res.ok) {
+    const data = await res.json().catch(() => null);
+    throw new ApiError(
+      res.status,
+      data?.error?.code || 'DOWNLOAD_FAILED',
+      data?.error?.message || 'Could not download export file.'
+    );
+  }
+  const blob = await res.blob();
+  const disposition = res.headers.get('content-disposition') || '';
+  const match = /filename="([^"]+)"/.exec(disposition);
+  const filename = match?.[1] || fallbackFilename;
+
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
