@@ -27,6 +27,7 @@ services:
       - creator_os_data:/app/.data
     security_opt:
       - no-new-privileges:true
+    # Readiness probe (/ready, alias /readyz): verifies persistence, local storage, and worker loop are ready
     healthcheck:
       test:
         [

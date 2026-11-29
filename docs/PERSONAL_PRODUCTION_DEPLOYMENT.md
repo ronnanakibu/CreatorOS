@@ -79,7 +79,11 @@ AI_GLOBAL_KILL_SWITCH="true"
 
 ## 3. Deploy with Docker Compose (Recommended)
 
-Review `compose.prod.yaml`. By default it binds `127.0.0.1:8080:8080` so the container is only reachable through your local HTTPS reverse proxy (or Tailscale/Cloudflare tunnel), mounts a persistent volume to `/app/.data`, sets `stop_grace_period: 30s`, and configures a container health check against `/health`.
+Review `compose.prod.yaml`. By default it binds `127.0.0.1:8080:8080` so the container is only reachable through your local HTTPS reverse proxy (or Tailscale/Cloudflare tunnel), mounts a persistent volume to `/app/.data`, sets `stop_grace_period: 30s`, and configures a container readiness `healthcheck` against `/ready` (overriding the `Dockerfile` image's default liveness `HEALTHCHECK` on `/health`).
+
+> **Liveness vs. Readiness:**
+> - **Liveness (`/health` or `/healthz`):** Confirms the HTTP server process is responsive and returns application metadata (`status: "ok"`).
+> - **Readiness (`/ready` or `/readyz`):** Confirms the JSON store, local object storage, and local background worker loop are initialized and ready to serve traffic (`ready: true`).
 
 If you want to bind-mount `/srv/creator-os/data` instead of a named Docker volume, replace the `creator_os_data:/app/.data` line in `compose.prod.yaml` with `/srv/creator-os/data:/app/.data`.
 

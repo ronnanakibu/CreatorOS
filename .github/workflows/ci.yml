@@ -43,3 +43,155 @@ jobs:
 
       - name: Verify production Docker image builds cleanly
         run: docker build -t creator-os:ci .
+
+      - name: Verify Docker runtime, non-root UID/GID, health, persistence & SIGTERM shutdown
+        run: |
+          set -euo pipefail
+          VOL_NAME="creator_os_ci_test_vol_${GITHUB_RUN_ID}"
+          C1="creator-os-ci-test-1-${GITHUB_RUN_ID}"
+          C2="creator-os-ci-test-2-${GITHUB_RUN_ID}"
+          SESSION_SEC="$(openssl rand -hex 32)"
+          ENC_KEY="$(openssl rand -hex 32)"
+          KEYRING="{\"1\":\"${ENC_KEY}\"}"
+
+          docker volume create "$VOL_NAME" >/dev/null
+
+          # 1. Start container with isolated volume and non-secret CI test config
+          docker run -d \
+            --name "$C1" \
+            -p 127.0.0.1:8080:8080 \
+            -v "${VOL_NAME}:/app/.data" \
+            -e NODE_ENV=production \
+            -e PORT=8080 \
+            -e APP_URL=http://127.0.0.1:8080 \
+            -e ALLOW_HTTP_APP_URL_IN_PROD=true \
+            -e TRUST_PROXY=false \
+            -e DATA_DIR=/app/.data \
+            -e PERSISTENCE_DRIVER=json \
+            -e OBJECT_STORAGE_DRIVER=local \
+            -e WORKER_DISPATCH_MODE=local \
+            -e REGISTRATION_MODE=disabled \
+            -e DEMO_ACCESS_ENABLED=false \
+            -e AI_PROVIDER_ENABLED=false \
+            -e AI_GLOBAL_KILL_SWITCH=true \
+            -e SESSION_SECRET="$SESSION_SEC" \
+            -e TOKEN_ENCRYPTION_KEYS="$KEYRING" \
+            creator-os:ci >/dev/null
+
+          # 2. Wait for Docker health status to become healthy
+          HEALTH_STATUS="starting"
+          for i in $(seq 1 35); do
+            HEALTH_STATUS="$(docker inspect --format '{{.State.Health.Status}}' "$C1")"
+            if [ "$HEALTH_STATUS" = "healthy" ]; then
+              break
+            fi
+            sleep 2
+          done
+          echo "Docker health status: $HEALTH_STATUS"
+          [ "$HEALTH_STATUS" = "healthy" ]
+
+          # 3. Verify non-root UID/GID 1001:1001
+          UID_NUM="$(docker exec "$C1" id -u)"
+          GID_NUM="$(docker exec "$C1" id -g)"
+          echo "Container runtime UID:GID = ${UID_NUM}:${GID_NUM}"
+          [ "$UID_NUM" = "1001" ]
+          [ "$GID_NUM" = "1001" ]
+
+          # 4. Verify /healthz, /readyz, and /api/v1/auth/config
+          HZ_CODE="$(curl -sS -o /tmp/hz.json -w '%{http_code}' http://127.0.0.1:8080/healthz)"
+          echo "/healthz HTTP $HZ_CODE"
+          [ "$HZ_CODE" = "200" ]
+
+          RZ_CODE="$(curl -sS -o /tmp/rz.json -w '%{http_code}' http://127.0.0.1:8080/readyz)"
+          echo "/readyz HTTP $RZ_CODE"
+          [ "$RZ_CODE" = "200" ]
+          node -e "const r = JSON.parse(require('fs').readFileSync('/tmp/rz.json','utf8')); if (r.ready !== true) process.exit(1); console.log('readyz verified: ready=' + r.ready + ', persistence=' + r.persistence?.driver + ', workerRunning=' + r.localWorker?.running);"
+
+          AUTH_CFG="$(curl -fsS http://127.0.0.1:8080/api/v1/auth/config)"
+          node -e "const c = JSON.parse(process.argv[1]); if (c.registrationEnabled !== false || c.demoEnabled !== false) process.exit(1); console.log('auth/config verified:', JSON.stringify(c));" "$AUTH_CFG"
+
+          # 5. Verify /app/.data is writable by UID 1001 and check logs for permission errors
+          docker exec "$C1" sh -c 'test -d /app/.data && touch /app/.data/.ci-persistence-marker && ls -ld /app/.data'
+          if docker logs "$C1" 2>&1 | grep -iE 'EACCES|EPERM|permission denied'; then
+            echo "Permission error detected in container logs"
+            exit 1
+          fi
+
+          # 6. Graceful SIGTERM shutdown via docker stop (within 30s grace period)
+          START_TS=$(date +%s)
+          docker stop --time 30 "$C1" >/dev/null
+          END_TS=$(date +%s)
+          ELAPSED=$((END_TS - START_TS))
+          EXIT_CODE="$(docker inspect --format '{{.State.ExitCode}}' "$C1")"
+          echo "Graceful SIGTERM stop elapsed=${ELAPSED}s, exitCode=${EXIT_CODE}"
+          [ "$EXIT_CODE" = "0" ]
+          [ "$ELAPSED" -lt 30 ]
+          docker logs "$C1" 2>&1 | grep -q 'server_shutting_down'
+          docker logs "$C1" 2>&1 | grep -q 'server_shutdown_complete'
+
+          # Remove first container while keeping the disposable volume
+          docker rm "$C1" >/dev/null
+
+          # 7. Recreate container against same volume; verify no stale lock and marker persists
+          docker run -d \
+            --name "$C2" \
+            -p 127.0.0.1:8080:8080 \
+            -v "${VOL_NAME}:/app/.data" \
+            -e NODE_ENV=production \
+            -e PORT=8080 \
+            -e APP_URL=http://127.0.0.1:8080 \
+            -e ALLOW_HTTP_APP_URL_IN_PROD=true \
+            -e TRUST_PROXY=false \
+            -e DATA_DIR=/app/.data \
+            -e PERSISTENCE_DRIVER=json \
+            -e OBJECT_STORAGE_DRIVER=local \
+            -e WORKER_DISPATCH_MODE=local \
+            -e REGISTRATION_MODE=disabled \
+            -e DEMO_ACCESS_ENABLED=false \
+            -e AI_PROVIDER_ENABLED=false \
+            -e AI_GLOBAL_KILL_SWITCH=true \
+            -e SESSION_SECRET="$SESSION_SEC" \
+            -e TOKEN_ENCRYPTION_KEYS="$KEYRING" \
+            creator-os:ci >/dev/null
+
+          for i in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:8080/readyz >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:8080/readyz | node -e "const r = JSON.parse(require('fs').readFileSync(0,'utf8')); if (r.ready !== true) process.exit(1);"
+          docker exec "$C2" test -f /app/.data/.ci-persistence-marker
+          echo "Volume persistence and stale-lock-free restart verified."
+
+          docker stop --time 15 "$C2" >/dev/null
+          docker rm "$C2" >/dev/null
+          docker volume rm "$VOL_NAME" >/dev/null
+
+      - name: Verify Docker Compose production configuration
+        run: |
+          set -euo pipefail
+          trap 'rm -f .env.production /tmp/compose-resolved.yaml' EXIT
+          cp .env.production.example .env.production
+          SESSION_SEC="$(openssl rand -hex 32)"
+          ENC_KEY="$(openssl rand -hex 32)"
+          sed -i "s|REPLACE_WITH_64_HEX_CHARS_GENERATED_BY_OPENSSL_RAND_HEX_32|${SESSION_SEC}|" .env.production
+          sed -i "s|REPLACE_WITH_64_HEX_CHARS_GENERATED_BY_OPENSSL_RAND_HEX_32|${ENC_KEY}|" .env.production
+
+          docker compose -f compose.prod.yaml config > /tmp/compose-resolved.yaml
+          grep -q 'host_ip: 127.0.0.1' /tmp/compose-resolved.yaml
+          grep -q 'published: "8080"' /tmp/compose-resolved.yaml
+          grep -q 'target: 8080' /tmp/compose-resolved.yaml
+          grep -q 'name: creator_os_data' /tmp/compose-resolved.yaml
+          grep -q 'stop_grace_period: 30s' /tmp/compose-resolved.yaml
+          grep -q 'no-new-privileges:true' /tmp/compose-resolved.yaml
+          grep -q 'REGISTRATION_MODE: disabled' /tmp/compose-resolved.yaml
+          grep -q 'DEMO_ACCESS_ENABLED: "false"' /tmp/compose-resolved.yaml
+          echo "compose.prod.yaml config verified cleanly (secrets redacted)."
+
+      - name: Cleanup temporary CI Docker resources
+        if: always()
+        run: |
+          docker rm -f "creator-os-ci-test-1-${GITHUB_RUN_ID}" "creator-os-ci-test-2-${GITHUB_RUN_ID}" 2>/dev/null || true
+          docker volume rm "creator_os_ci_test_vol_${GITHUB_RUN_ID}" 2>/dev/null || true
+          rm -f .env.production /tmp/compose-resolved.yaml /tmp/hz.json /tmp/rz.json
