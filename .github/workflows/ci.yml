@@ -257,26 +257,28 @@ jobs:
           BKP_DIR="/tmp/ci-backups-${GITHUB_RUN_ID}"
           RST_DIR="/tmp/ci-restore-${GITHUB_RUN_ID}"
           mkdir -p "$BKP_DIR" "$RST_DIR"
+          chmod 777 "$BKP_DIR" "$RST_DIR"
           trap 'docker volume rm "$BKP_VOL" 2>/dev/null || true; rm -rf "$BKP_DIR" "$RST_DIR"' EXIT
 
           docker volume create "$BKP_VOL" >/dev/null
           # Initialize volume with a bootstrapped owner store + disposable media file as UID 1001
+          # Mount at /app/.data so Docker copies image's 1001:1001 directory ownership to the fresh volume
           docker run --rm \
-            -v "${BKP_VOL}:/data" \
-            -e DATA_DIR=/data \
+            -v "${BKP_VOL}:/app/.data" \
+            -e DATA_DIR=/app/.data \
             -e OWNER_EMAIL="ci-backup@example.invalid" \
             -e OWNER_PASSWORD="CI-Disposable-Password-2026!" \
             -e OWNER_NAME="CI Owner" \
             -e OWNER_WORKSPACE_NAME="CI Studio" \
             creator-os:ci \
-            sh -c 'bun run scripts/bootstrap-owner.ts >/dev/null && mkdir -p /data/storage/ws_ci && printf "disposable-media-bytes-v24" > /data/storage/ws_ci/sample.mp4'
+            sh -c 'bun run scripts/bootstrap-owner.ts >/dev/null && mkdir -p /app/.data/storage/ws_ci && printf "disposable-media-bytes-v24" > /app/.data/storage/ws_ci/sample.mp4'
 
           # Run backup inside container
           docker run --rm \
-            -v "${BKP_VOL}:/data:ro" \
+            -v "${BKP_VOL}:/app/.data:ro" \
             -v "${BKP_DIR}:/backups" \
             creator-os:ci \
-            bun run scripts/backup.ts --data-dir /data --backup-dir /backups --retain 5 >/dev/null
+            bun run scripts/backup.ts --data-dir /app/.data --backup-dir /backups --retain 5 >/dev/null
 
           BACKUP_NAME="$(ls -1 "$BKP_DIR" | grep '^creator-os-backup-' | head -n 1)"
           [ -n "$BACKUP_NAME" ]
