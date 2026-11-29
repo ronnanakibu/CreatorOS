@@ -1,19 +1,19 @@
 # Creator OS v2.4 — Personal Production Verification & Evidence Report
 
-**Verification Timestamp (UTC):** `2026-11-29T02:26:42Z`  
+**Verification Timestamp (UTC):** `2026-11-29T05:58:00Z`  
 **Target Release:** `2.4.0-personal` (Private, single-owner, single-instance deployment)  
 **Final Readiness Verdict:** **`PERSONAL_PRODUCTION_CANDIDATE`**
 
-> **Honest Verdict Rationale:** All application code, security hardening, data-integrity protections, automated tests (28/28), static analysis, production frontend build, dependency audit (0 vulnerabilities), CLI owner bootstrap, backup/restore scripts, production runtime startup/readiness/SIGTERM shutdown, and live Chromium browser verification passed with exit code `0`. The final status is **`PERSONAL_PRODUCTION_CANDIDATE`** (not `PERSONAL_PRODUCTION_READY`) solely because the `docker` CLI/daemon is not installed in this sandbox (`which docker` empty), so `docker build` and `docker compose -f compose.prod.yaml up` could not be executed here and must be run on the owner's deployment host.
+> **Honest Verdict Rationale:** All application code, security hardening, data-integrity protections, automated tests (`29/29` passed on Linux CI; `28/29` passed + `1` Windows `EPERM` symlink subtest `BLOCKED` on unprivileged Windows), static analysis, production frontend build, dependency audit (`0` vulnerabilities), CLI owner bootstrap, backup/restore scripts, Docker image build, Docker runtime smoke test, Docker Compose runtime smoke test, and disposable-volume Docker backup/restore smoke test passed in GitHub Actions CI (`https://github.com/ronnanakibu/CreatorOS/actions/runs/46231280363`). The final status remains conservatively **`PERSONAL_PRODUCTION_CANDIDATE`** (not `PERSONAL_PRODUCTION_READY`) because Docker Desktop is not installed on the local Windows verification host, so live deployment and HTTPS reverse-proxy verification on the owner's target Windows host must still be executed by the owner at cutover.
 
 ---
 
 ## 1. Environment & Baseline Notes
 
-- **Workspace Path:** `/app/applet` (non-git snapshot; `git rev-parse` reports `not a git repository`).
-- **Pre-existing `.data/`:** Preserved untouched throughout all verification runs (all tests and CLI smoke tests executed against isolated `/tmp/creator-os-*` directories).
-- **Runtime Tooling Verified:** Bun `1.4.4`, Vite `8.4.0`, TypeScript `7.0.2`, Oxlint `1.95.0`, Chromium via `playwright-cli`.
-- **Unavailable Host Tooling in Sandbox:** `docker` (`DOCKER_NOT_INSTALLED`).
+- **Repository & Branch:** `ronnanakibu/CreatorOS` (`fix/v2.4-docker-production`, PR #1, not merged to `main`).
+- **Pre-existing `.data/`:** Preserved untouched throughout all verification runs (all tests and CI Docker smoke tests executed against isolated temporary directories and disposable Docker volumes).
+- **Linux CI Environment (`ubuntu-26.04`):** Bun `1.4.4`, Node.js `22`, Docker Engine & Docker Compose v2.
+- **Windows Verification Host:** Bun `1.4.4`, Node.js `v24.18.0`, npm `11.16.0`, Git `2.55.0.windows.1`; Docker Desktop not installed (`DOCKER_NOT_INSTALLED`).
 
 ---
 
@@ -21,11 +21,13 @@
 
 | Check | Exact Command | Exit Code | Result | Key Observed Evidence |
 | --- | --- | :---: | :---: | --- |
+| Frozen Lockfile Install | `bun install --frozen-lockfile` | `0` | **PASS** | Verified on both Linux CI and Windows host (`Bun 1.4.4`, `bun.lock` unchanged). |
 | Typecheck | `npm run typecheck` (`tsc --noEmit`) | `0` | **PASS** | Zero TypeScript errors across frontend, server, shared domain, scripts, and all 5 test suites. |
-| Static Lint | `npm run lint` (`oxlint --deny-warnings src server shared scripts server.ts vite.config.ts`) | `0` | **PASS** | `Found 0 warnings and 0 errors. Finished in 27ms on 59 files with 96 rules`. *(Note: `typescript-eslint` throws an unsupported-version error on TypeScript `7.0.2`; `oxlint` natively lints TS 7.0 + TSX + JS with zero warnings allowed.)* |
-| Production Build | `npm run build` (`vite build`) | `0` | **PASS** | `1690 modules transformed`, `dist/index.html`, CSS & JS bundles emitted in `570ms`. Zero `__dirname` warnings (`vite.config.ts` updated to `import.meta.dirname`). |
-| Dependency Audit | `bun audit` | `0` | **PASS** | `bun audit v1.4.4 — No vulnerabilities found (checked 347 packages)`. Resolved prior `minimatch` ReDoS advisory via `package.json` `"overrides": { "minimatch": "^11.0.1" }` and regenerated `bun.lock`; verified `archiver` ZIP export continues passing in integration tests. |
-| Automated Test Suite | `npm test` | `0` | **PASS** | **28 / 28 tests passed**, 0 failed, 0 skipped (`duration_ms: 4077.71`) across all 5 suites: `server/services/domainLogic.test.ts`, `server/api.integration.test.ts`, `server/v22.production.test.ts`, `server/v23.remediation.test.ts`, and `server/v24.personalProduction.test.ts`. |
+| Static Lint | `npm run lint` (`oxlint --deny-warnings src server shared scripts server.ts vite.config.ts`) | `0` | **PASS** | `Found 0 warnings and 0 errors. Finished in 66ms on 59 files with 96 rules`. |
+| Production Build | `npm run build` (`vite build`) | `0` | **PASS** | `1690 modules transformed`, `dist/index.html`, CSS & JS bundles emitted in `1.69s`. |
+| Dependency Audit | `bun audit` | `0` | **PASS** | `bun audit v1.4.4 — No vulnerabilities found (checked 347 packages)`. |
+| Automated Test Suite (Linux CI) | `npm test` | `0` | **PASS** | **29 passed, 0 failed, 0 skipped** (`duration_ms: 3757.63`) across all 5 suites, including Linux symlink escape test (`SYMLINK_ESCAPE_BLOCKED`). |
+| Automated Test Suite (Windows Host) | `npm test` | `0` | **PASS (1 subtest `BLOCKED`)** | **28 passed, 0 failed, 1 skipped** (`duration_ms: 9960.33`). Only `blocks symlink escape in private storage` was marked `ENVIRONMENT_BLOCKED` after verifying `EPERM` on unprivileged Windows. |
 
 ---
 
@@ -71,14 +73,14 @@ Tested with both `./node_modules/.bin/tsx server.ts` and `bun run server.ts` (ma
 | --- | :---: | --- |
 | `Dockerfile` non-root user (`1001:1001`) portable remediation | **PASS** | Replaced Debian-missing `addgroup`/`adduser` with portable `groupadd`/`useradd` (with `addgroup`/`adduser` fallback), `/app/.data` & `/app/.data/storage` ownership `1001:1001`, and `USER 1001:1001`. |
 | `.env.production.example` + `.gitignore` + `.dockerignore` | **PASS** | Template created with all v2.4 production variables and placeholder secrets; `.gitignore` unignores `!.env.production.example`; `.dockerignore` permits template while excluding `.env` / `.env.*`; `validateProductionConfig()` returned `{"valid":true,"errors":[],"warnings":[]}`. |
-| `compose.prod.yaml` config & port alignment (`127.0.0.1:8080:8080`) | **PASS** | Verified in CI run `46230436753` (`compose.prod.yaml config` with ephemeral `.env.production`): `127.0.0.1:8080:8080`, named volume `creator_os_data`, `stop_grace_period: 30s`, `no-new-privileges:true`, `REGISTRATION_MODE: disabled`, `DEMO_ACCESS_ENABLED: "false"`. |
-| GitHub Actions CI (`Creator OS CI`, PR #1) | **PASS** | Run <https://github.com/ronnanakibu/CreatorOS/actions/runs/46230436753> (Job <https://github.com/ronnanakibu/CreatorOS/actions/runs/46230436753/job/141244813945>) passed all steps: `bun install --frozen-lockfile`, `typecheck`, `lint`, `npm test` (including Linux symlink test), `npm run build`, `bun audit`, `docker build -t creator-os:ci .`, runtime smoke test, and `compose.prod.yaml config`. |
-| CI Docker runtime: non-root, `/healthz`, `/readyz`, `/api/v1/auth/config`, `/app/.data` write | **PASS** | Observed in CI job `141244813945`: `Docker health status: healthy`, `Container runtime UID:GID = 1001:1001`, `/healthz HTTP 200`, `/readyz HTTP 200` (`ready=true, persistence=json, workerRunning=true`), `auth/config` (`{"registrationEnabled":false,"demoEnabled":false,"deploymentMode":"PERSONAL_SINGLE_INSTANCE"}`), `drwxr-xr-x 3 appuser appgroup /app/.data`, zero permission errors. |
-| CI Docker volume persistence & graceful `SIGTERM` shutdown | **PASS** | Observed in CI job `141244813945`: `Graceful SIGTERM stop elapsed=0s, exitCode=0` with `server_shutting_down` & `server_shutdown_complete` logged; container recreated on same disposable volume with marker intact (`Volume persistence and stale-lock-free restart verified.`). |
-| Docker container backup/restore smoke test | **NOT_RUN** | Not executed inside Docker in CI (CLI `scripts/backup.sh` & `scripts/restore.sh` were verified separately on host in Section 3.1). |
+| CI Docker image build (`docker build -t creator-os:ci .`) | **PASS** | Run <https://github.com/ronnanakibu/CreatorOS/actions/runs/46231280363> (Job <https://github.com/ronnanakibu/CreatorOS/actions/runs/46231280363/job/141247413852>): `oven/bun:1.4.4-slim` multi-stage build succeeded. |
+| CI Docker runtime (`docker run`): non-root, `/healthz`, `/readyz`, `/api/v1/auth/config`, `/app/.data` write | **PASS** | Observed in CI job `141247413852`: `Docker health status: healthy`, `Container runtime UID:GID = 1001:1001`, `/healthz HTTP 200`, `/readyz HTTP 200`, `ready=true, persistence=json, workerRunning=true`, `registrationEnabled: false, demoEnabled: false`, `/app/.data` owned by `appuser:appgroup`, zero permission errors. |
+| CI Docker volume persistence & graceful `SIGTERM` shutdown | **PASS** | Observed in CI job `141247413852`: `Graceful SIGTERM stop` exited `0` within grace period with `server_shutting_down` & `server_shutdown_complete` logged; recreated container on same disposable volume with marker intact and no stale lockfile. |
+| CI Docker Compose config & runtime (`docker compose up -d` + `stop`) | **PASS** | Observed in CI job `141247413852`: `compose.prod.yaml config` verified (`127.0.0.1:8080:8080`, `stop_grace_period: 30s`, `no-new-privileges:true`, locked-down defaults); `Compose service health status: healthy`, `Compose /healthz HTTP 200, /readyz HTTP 200`, `Compose runtime UID:GID = 1001:1001`, persistent volume mounted at `/app/.data`, `Compose graceful stop exitCode=0`. |
+| CI Docker backup & restore smoke test (disposable volume) | **PASS** | Observed in CI job `141247413852`: `Container backup created: creator-os-backup-2026-11-29T05-57-27-669Z (manifest.json + store.json + media present)`, `Container backup SHA-256 manifest verification passed`, `Container restore byte-for-byte match verified (store.json + sample.mp4)`. |
 | Local Windows `bun install --frozen-lockfile` & `bun audit` | **PASS** | Bun `1.4.4`: `12 packages installed [8.53s]`, `No vulnerabilities found (checked 347 packages) [368.00ms]`. |
 | Local Windows `npm test` symlink escape subtest | **BLOCKED** | `server/v24.personalProduction.test.ts` subtest `blocks symlink escape in private storage` verified `EPERM` and marked `ENVIRONMENT_BLOCKED` on unprivileged Windows (`28` passed, `0` failed, `1` skipped). |
-| Local Windows `docker build`, `docker compose config` & live container runtime | **NOT_RUN** | `docker` CLI / Docker Desktop is not installed on this Windows verification host (`DOCKER_FOUND=False`). Owner should run `docker compose -f compose.prod.yaml up -d --build` on their target Docker Desktop host before going live. |
+| Local Windows `docker build`, `docker compose` & live container runtime | **NOT_RUN** | `docker` CLI / Docker Desktop is not installed on this Windows verification host (`DOCKER_FOUND=False`). Owner should run `docker compose -f compose.prod.yaml up -d --build` on their target Docker Desktop host before going live. |
 
 ---
 
