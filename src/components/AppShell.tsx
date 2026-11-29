@@ -26,6 +26,7 @@ import type { NotificationItem } from '../../shared/domain';
 import { useAuth } from '../context/AuthContext';
 import { apiRequest } from '../lib/api';
 import { t } from '../lib/i18n';
+import { BrandMark } from './BrandMark';
 
 interface BreadcrumbItem {
   label: string;
@@ -175,10 +176,10 @@ export function AppShell({ breadcrumbs, primaryAction, children }: AppShellProps
       {/* Desktop Persistent Sidebar */}
       <aside className="hidden lg:flex lg:flex-col lg:w-[232px] lg:fixed lg:inset-y-0 bg-[#11151C] border-r border-[#2A3340] z-30">
         <div className="h-16 px-5 flex items-center justify-between border-b border-[#2A3340]">
-          <Link to="/overview" className="font-display font-semibold tracking-tight text-base text-[#F3F5F7]">
-            Creator OS
+          <Link to="/overview" className="inline-flex items-center">
+            <BrandMark size={26} />
           </Link>
-          <span className="text-[10px] font-mono text-[#707C8C]">v2.3</span>
+          <span className="text-[10px] font-mono text-[#707C8C]">v2.4</span>
         </div>
 
         {/* Workspace Context / Switcher */}
@@ -259,7 +260,7 @@ export function AppShell({ breadcrumbs, primaryAction, children }: AppShellProps
           />
           <aside className="relative w-72 max-w-[85vw] bg-[#11151C] border-r border-[#2A3340] flex flex-col z-10">
             <div className="h-14 px-4 flex items-center justify-between border-b border-[#2A3340]">
-              <span className="font-display font-semibold text-base">Creator OS</span>
+              <BrandMark size={24} />
               <button
                 type="button"
                 aria-label="Close navigation menu"

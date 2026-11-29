@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { ArrowRight, CheckCircle2, Eye, EyeOff, Lock, ShieldCheck } from 'lucide-react';
+import { BrandMark } from '../components/BrandMark';
 import { useAuth } from '../context/AuthContext';
 import { ApiError, buildApiUrl } from '../lib/api';
 
@@ -95,9 +96,7 @@ export function LoginPage() {
       {/* Left Editorial Brief Column */}
       <div className="lg:w-[46%] xl:w-[44%] border-b lg:border-b-0 lg:border-r border-[#2A3340] bg-[#11151C] p-8 lg:p-14 flex flex-col justify-between">
         <div>
-          <p className="font-display text-lg font-semibold tracking-tight text-[#F3F5F7]">
-            Creator OS
-          </p>
+          <BrandMark size={32} />
           <h1 className="mt-10 font-display text-3xl lg:text-4xl font-semibold leading-tight text-[#F3F5F7] max-w-md">
             Editorial production workspace for knowledge creators.
           </h1>
