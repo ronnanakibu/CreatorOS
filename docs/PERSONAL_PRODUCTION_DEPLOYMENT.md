@@ -239,44 +239,39 @@ docker compose -f compose.prod.yaml exec `
   creator-os bun run scripts/bootstrap-owner.ts
 ```
 
-### 6.5 Windows Backup & Restore (Docker Named Volume)
+### 6.5 Windows Backup & Restore (`scripts/windows/*.ps1`)
 
-Create a host backup directory and run the built-in backup script inside a temporary container against the `creator_os_data` volume:
+Creator OS provides three PowerShell wrappers that reuse `scripts/backup.ts` and `scripts/restore.ts` inside the `creator-os:2.4-personal` container (UID/GID `1001:1001`, mounting `creator_os_data` at `/app/.data`):
+
+- **Short Maintenance Interruption:** `Backup-CreatorOS.ps1` and `Restore-CreatorOS.ps1` temporarily stop the `creator-os` Compose service before reading/writing `creator_os_data` so `store.json` and `storage/` are never copied mid-write, then automatically restart the service in a `finally` block if it was running before.
+- **Secrets Warning (`.env.production` & `TOKEN_ENCRYPTION_KEYS`):** Full-instance backups contain `store.json`, `storage/`, and `manifest.json` — they do **not** contain `.env.production`. Keep `SESSION_SECRET` and `TOKEN_ENCRYPTION_KEYS` backed up separately in a password manager or encrypted offline storage (never in ordinary backup folders or Git). Losing `TOKEN_ENCRYPTION_KEYS` makes previously encrypted social integration credentials unrecoverable.
+- **External Backup Storage:** By default backups are stored at `%LOCALAPPDATA%\CreatorOS\backups` (outside the Git repository and Docker volume). Periodically copy verified backups to an external USB drive or encrypted off-host storage.
+
+#### First Backup (and Retention)
 
 ```powershell
-New-Item -ItemType Directory -Force -Path .\backups | Out-Null
+# Default: backs up to %LOCALAPPDATA%\CreatorOS\backups and retains 14 verified backups
+.\scripts\windows\Backup-CreatorOS.ps1
 
-# Create a verified full backup (store.json + storage/ + manifest.json)
-docker run --rm `
-  -v creator_os_data:/data:ro `
-  -v "${PWD}\backups:/backups" `
-  creator-os:2.4-personal `
-  bun run scripts/backup.ts --data-dir /data --backup-dir /backups --retain 14
+# Custom destination and retention count:
+.\scripts\windows\Backup-CreatorOS.ps1 -BackupRoot "D:\CreatorOS-Backups" -RetentionCount 14
 ```
 
-To verify a backup without touching live data:
+#### Verify a Backup (Read-Only, Never Touches Live Volume)
 
 ```powershell
-$BackupName = "creator-os-backup-<TIMESTAMP>"
-docker run --rm `
-  -v "${PWD}\backups:/backups:ro" `
-  creator-os:2.4-personal `
-  bun run scripts/restore.ts --backup-dir "/backups/$BackupName" --verify-only
+.\scripts\windows\Verify-CreatorOSBackup.ps1 -BackupPathOrName "creator-os-backup-<TIMESTAMP>"
 ```
 
-To restore into `creator_os_data` (always stop the running container first):
+#### Restore Preview & Recovery After Accidental Data Loss
 
 ```powershell
-docker compose -f compose.prod.yaml stop
+# 1. Preview what will be restored without modifying creator_os_data:
+.\scripts\windows\Restore-CreatorOS.ps1 -BackupName "creator-os-backup-<TIMESTAMP>" -WhatIf
 
-docker run --rm `
-  -v creator_os_data:/data `
-  -v "${PWD}\backups:/backups:ro" `
-  creator-os:2.4-personal `
-  bun run scripts/restore.ts --backup-dir "/backups/$BackupName" --target-dir /data
-
-docker compose -f compose.prod.yaml up -d
-Invoke-RestMethod -Uri http://127.0.0.1:8080/readyz
+# 2. Restore (verifies SHA-256 manifest first, prompts for explicit "RESTORE" confirmation,
+#    stops service, preserves a .pre-restore-* snapshot, restarts, and verifies /readyz):
+.\scripts\windows\Restore-CreatorOS.ps1 -BackupName "creator-os-backup-<TIMESTAMP>"
 ```
 
 ---

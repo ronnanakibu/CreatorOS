@@ -74,6 +74,16 @@ function writeFileAtomicFsync(filePath: string, content: string, mode = 0o600): 
   fs.renameSync(tmpPath, filePath);
 }
 
+export function parsePositiveRetentionCount(raw: unknown, source = 'retentionCount'): number {
+  const num = typeof raw === 'number' ? raw : Number(String(raw ?? '').trim());
+  if (!Number.isInteger(num) || num < 1) {
+    throw new Error(
+      `INVALID_RETENTION_COUNT: ${source} must be a positive integer (>= 1); received "${String(raw)}".`
+    );
+  }
+  return num;
+}
+
 /**
  * Creates a full verified backup of Creator OS DATA_DIR (store.json + all private storage/ media)
  * with SHA-256 manifest, strict permissions, and non-destructive retention pruning.
@@ -83,6 +93,11 @@ export async function createFullInstanceBackup(options: {
   backupRoot?: string;
   retentionCount?: number;
 } = {}): Promise<FullBackupResult> {
+  const retentionCount =
+    options.retentionCount !== undefined
+      ? parsePositiveRetentionCount(options.retentionCount, 'retentionCount')
+      : parsePositiveRetentionCount(process.env.BACKUP_RETENTION_COUNT || '14', 'BACKUP_RETENTION_COUNT');
+
   const dataDir = path.resolve(options.dataDir || getDataDir());
   const storePath = path.join(dataDir, 'store.json');
   if (!fs.existsSync(storePath)) {
@@ -192,10 +207,7 @@ export async function createFullInstanceBackup(options: {
     }
 
     // 5. Non-destructive retention pruning (always keep at least 1 verified good backup)
-    const retentionCount = Math.max(
-      1,
-      options.retentionCount ?? Number(process.env.BACKUP_RETENTION_COUNT || '14')
-    );
+    const effectiveRetention = Math.max(1, retentionCount);
     const prunedBackups: string[] = [];
     const existingDirs = fs
       .readdirSync(backupRoot, { withFileTypes: true })
@@ -208,8 +220,8 @@ export async function createFullInstanceBackup(options: {
       .filter((d) => d.hasManifest)
       .sort((a, b) => b.name.localeCompare(a.name));
 
-    if (existingDirs.length > retentionCount) {
-      const toRemove = existingDirs.slice(retentionCount);
+    if (existingDirs.length > effectiveRetention) {
+      const toRemove = existingDirs.slice(effectiveRetention);
       for (const old of toRemove) {
         fs.rmSync(old.fullPath, { recursive: true, force: true });
         prunedBackups.push(old.name);
@@ -244,8 +256,13 @@ async function main() {
       dataDir = args[++i];
     } else if (args[i] === '--backup-dir' && args[i + 1]) {
       backupRoot = args[++i];
-    } else if (args[i] === '--retention' && args[i + 1]) {
-      retentionCount = Number(args[++i]);
+    } else if (args[i] === '--retention' || args[i] === '--retain') {
+      const val = args[i + 1];
+      if (!val) {
+        throw new Error(`INVALID_RETENTION_COUNT: ${args[i]} requires a positive integer value.`);
+      }
+      retentionCount = parsePositiveRetentionCount(val, args[i]);
+      i++;
     }
   }
 

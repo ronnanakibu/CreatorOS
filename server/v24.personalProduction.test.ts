@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { after, before, test } from 'node:test';
 import { createServerApp } from '../server';
-import { createFullInstanceBackup } from '../scripts/backup';
+import { createFullInstanceBackup, parsePositiveRetentionCount } from '../scripts/backup';
 import { bootstrapOwnerAccount } from '../scripts/bootstrap-owner';
-import { restoreFullInstanceBackup } from '../scripts/restore';
+import { restoreFullInstanceBackup, verifyFullInstanceBackup } from '../scripts/restore';
 import {
   isDemoAccessEnabled,
   isRegistrationEnabled,
@@ -1021,4 +1022,123 @@ test('v2.4 Data Integrity, Backup/Restore, Owner Bootstrap CLI, Guarded Worker &
   assert.equal(igAnalytics.snapshots[0].metrics.likes, 250);
   assert.equal(igAnalytics.snapshots[0].metrics.comments, 14);
   assert.equal(igAnalytics.snapshots[0].metrics.avgViewDurationSec, null);
+});
+
+test('v2.4 Backup/Restore Hardening: retention pruning, --retain alias, tamper/corruption rejection & pre-restore snapshot', async () => {
+  // 1. Invalid retention count rejected fail-closed
+  for (const bad of [0, -1, 1.5, Number.NaN, 'abc', '']) {
+    assert.throws(() => parsePositiveRetentionCount(bad), /INVALID_RETENTION_COUNT/);
+  }
+
+  const testDir = path.join(tempRoot, 'backup-hardening');
+  const srcData = path.join(testDir, 'data');
+  const bkpRoot = path.join(testDir, 'backups');
+  const targetDir = path.join(testDir, 'target');
+  await bootstrapOwnerAccount({
+    email: 'bkp-owner@creator.local',
+    password: 'StrongBackupPassword2026!',
+    dataDir: srcData,
+  });
+  fs.mkdirSync(path.join(srcData, 'storage', 'ws_bkp'), { recursive: true });
+  const mediaRel = 'ws_bkp/clip.mp4';
+  const originalMedia = Buffer.from('original-video-bytes-12345');
+  fs.writeFileSync(path.join(srcData, 'storage', mediaRel), originalMedia);
+
+  await assert.rejects(
+    () => createFullInstanceBackup({ dataDir: srcData, backupRoot: bkpRoot, retentionCount: 0 }),
+    /INVALID_RETENTION_COUNT/
+  );
+
+  // 2. Retention pruning preserves newest N backups and always keeps >= 1
+  const b1 = await createFullInstanceBackup({ dataDir: srcData, backupRoot: bkpRoot, retentionCount: 5 });
+  await new Promise((r) => setTimeout(r, 15));
+  const b2 = await createFullInstanceBackup({ dataDir: srcData, backupRoot: bkpRoot, retentionCount: 5 });
+  await new Promise((r) => setTimeout(r, 15));
+  const b3 = await createFullInstanceBackup({ dataDir: srcData, backupRoot: bkpRoot, retentionCount: 2 });
+  assert.equal(b3.prunedBackups.length, 1);
+  assert.equal(fs.existsSync(b1.backupDir), false);
+  assert.equal(fs.existsSync(b2.backupDir), true);
+  assert.equal(fs.existsSync(b3.backupDir), true);
+
+  await new Promise((r) => setTimeout(r, 15));
+  const b4 = await createFullInstanceBackup({ dataDir: srcData, backupRoot: bkpRoot, retentionCount: 1 });
+  assert.equal(fs.existsSync(b4.backupDir), true);
+  const remaining = fs.readdirSync(bkpRoot).filter((n) => n.startsWith('creator-os-backup-'));
+  assert.equal(remaining.length, 1);
+
+  // 3. --retain CLI alias works and rejects invalid --retain 0
+  const tsxCli = path.resolve('node_modules', 'tsx', 'dist', 'cli.mjs');
+  await new Promise((r) => setTimeout(r, 15));
+  const cliOut = execFileSync(
+    process.execPath,
+    [tsxCli, 'scripts/backup.ts', '--data-dir', srcData, '--backup-dir', bkpRoot, '--retain', '1'],
+    { encoding: 'utf8' }
+  );
+  const cliParsed = JSON.parse(cliOut);
+  assert.equal(cliParsed.status, 'backup_created');
+  assert.ok(cliParsed.mediaCount >= 1);
+
+  assert.throws(
+    () =>
+      execFileSync(
+        process.execPath,
+        [tsxCli, 'scripts/backup.ts', '--data-dir', srcData, '--backup-dir', bkpRoot, '--retain', '0'],
+        { encoding: 'utf8', stdio: 'pipe' }
+      ),
+    /INVALID_RETENTION_COUNT/
+  );
+
+  // 4. Verification error cases on disposable backup copies
+  await assert.rejects(
+    () => verifyFullInstanceBackup(path.join(testDir, 'does-not-exist')),
+    /BACKUP_NOT_FOUND/
+  );
+
+  const missingManifestDir = path.join(testDir, 'bad-missing-manifest');
+  fs.cpSync(cliParsed.backupDir, missingManifestDir, { recursive: true });
+  fs.unlinkSync(path.join(missingManifestDir, 'manifest.json'));
+  await assert.rejects(() => verifyFullInstanceBackup(missingManifestDir), /MANIFEST_MISSING/);
+
+  const invalidManifestDir = path.join(testDir, 'bad-invalid-manifest');
+  fs.cpSync(cliParsed.backupDir, invalidManifestDir, { recursive: true });
+  fs.writeFileSync(path.join(invalidManifestDir, 'manifest.json'), '{"formatVersion":99}', 'utf8');
+  await assert.rejects(() => verifyFullInstanceBackup(invalidManifestDir), /MANIFEST_INVALID/);
+
+  const corruptStoreDir = path.join(testDir, 'bad-corrupt-store');
+  fs.cpSync(cliParsed.backupDir, corruptStoreDir, { recursive: true });
+  fs.writeFileSync(path.join(corruptStoreDir, 'store.json'), '{broken', 'utf8');
+  await assert.rejects(
+    () => verifyFullInstanceBackup(corruptStoreDir),
+    /STORE_SIZE_MISMATCH|STORE_CHECKSUM_MISMATCH|STORE_JSON_INVALID/
+  );
+
+  const missingMediaDir = path.join(testDir, 'bad-missing-media');
+  fs.cpSync(cliParsed.backupDir, missingMediaDir, { recursive: true });
+  fs.unlinkSync(path.join(missingMediaDir, 'storage', mediaRel));
+  await assert.rejects(() => verifyFullInstanceBackup(missingMediaDir), /MEDIA_BACKUP_MISSING/);
+
+  const badMediaChecksumDir = path.join(testDir, 'bad-media-checksum');
+  fs.cpSync(cliParsed.backupDir, badMediaChecksumDir, { recursive: true });
+  // Same byte length, different content -> specifically triggers MEDIA_CHECKSUM_MISMATCH
+  fs.writeFileSync(
+    path.join(badMediaChecksumDir, 'storage', mediaRel),
+    Buffer.from('tampered-video-bytes-12345')
+  );
+  await assert.rejects(() => verifyFullInstanceBackup(badMediaChecksumDir), /MEDIA_CHECKSUM_MISMATCH/);
+
+  // 5. Restore preserves pre-restore snapshot and keeps source backup intact
+  await bootstrapOwnerAccount({
+    email: 'old-target@creator.local',
+    password: 'OldTargetPassword2026!',
+    dataDir: targetDir,
+  });
+  const restoreRes = await restoreFullInstanceBackup({
+    backupDir: cliParsed.backupDir,
+    targetDataDir: targetDir,
+  });
+  assert.equal(restoreRes.restored, true);
+  assert.ok(restoreRes.preRestoreSnapshotDir && fs.existsSync(restoreRes.preRestoreSnapshotDir));
+  assert.equal(fs.existsSync(path.join(restoreRes.preRestoreSnapshotDir, 'store.json')), true);
+  assert.equal(fs.existsSync(cliParsed.backupDir), true);
+  assert.deepEqual(fs.readFileSync(path.join(targetDir, 'storage', mediaRel)), originalMedia);
 });

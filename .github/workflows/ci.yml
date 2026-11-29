@@ -306,6 +306,123 @@ jobs:
           cmp -s "${BKP_DIR}/${BACKUP_NAME}/storage/ws_ci/sample.mp4" "${RST_DIR}/storage/ws_ci/sample.mp4"
           echo "Container restore byte-for-byte match verified (store.json + sample.mp4)."
 
+      - name: Verify PowerShell backup, verify & restore wrappers (pwsh + disposable Compose volume)
+        run: |
+          set -euo pipefail
+          if ! command -v pwsh >/dev/null 2>&1; then
+            echo "pwsh not installed on runner; skipping PowerShell wrapper integration test."
+            exit 0
+          fi
+
+          PS_PROJ="creator_os_ps_ci_${GITHUB_RUN_ID}"
+          PS_VOL="creator_os_ps_ci_vol_${GITHUB_RUN_ID}"
+          PS_OVERRIDE="/tmp/compose.ps-ci.${GITHUB_RUN_ID}.yaml"
+          PS_BKP_ROOT="/tmp/ps-backups-${GITHUB_RUN_ID}"
+          mkdir -p "$PS_BKP_ROOT"
+          chmod 777 "$PS_BKP_ROOT"
+
+          cat > "$PS_OVERRIDE" <<EOF
+          services:
+            creator-os:
+              image: creator-os:ci
+              container_name: creator-os-ps-ci-${GITHUB_RUN_ID}
+              env_file:
+                - ${PWD}/.env.production
+              ports:
+                - "127.0.0.1:8080:8080"
+              volumes:
+                - creator_os_data:/app/.data
+              stop_grace_period: 30s
+              healthcheck:
+                test: ["CMD", "bun", "-e", "fetch('http://127.0.0.1:8080/ready').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+                interval: 5s
+                timeout: 5s
+                retries: 10
+                start_period: 5s
+          volumes:
+            creator_os_data:
+              name: ${PS_VOL}
+          EOF
+
+          cleanup_ps() {
+            docker compose -p "$PS_PROJ" -f "$PS_OVERRIDE" down -v --remove-orphans 2>/dev/null || true
+            rm -rf .env.production "$PS_OVERRIDE" "$PS_BKP_ROOT"
+          }
+          trap cleanup_ps EXIT
+
+          cp .env.production.example .env.production
+          SESSION_SEC="$(openssl rand -hex 32)"
+          ENC_KEY="$(openssl rand -hex 32)"
+          [ "$SESSION_SEC" != "$ENC_KEY" ]
+          sed -i "s|^SESSION_SECRET=.*|SESSION_SECRET=\"${SESSION_SEC}\"|" .env.production
+          sed -i "s|^TOKEN_ENCRYPTION_KEYS=.*|TOKEN_ENCRYPTION_KEYS={\"1\":\"${ENC_KEY}\"}|" .env.production
+          sed -i "s|^APP_URL=.*|APP_URL=\"http://127.0.0.1:8080\"|" .env.production
+          sed -i "s|^ALLOW_HTTP_APP_URL_IN_PROD=.*|ALLOW_HTTP_APP_URL_IN_PROD=\"true\"|" .env.production
+          sed -i "s|^TRUST_PROXY=.*|TRUST_PROXY=\"false\"|" .env.production
+
+          docker compose -p "$PS_PROJ" -f "$PS_OVERRIDE" up -d
+          CID="$(docker compose -p "$PS_PROJ" -f "$PS_OVERRIDE" ps -q creator-os)"
+          for i in $(seq 1 30); do
+            [ "$(docker inspect --format '{{.State.Health.Status}}' "$CID")" = "healthy" ] && break
+            sleep 2
+          done
+          [ "$(docker inspect --format '{{.State.Health.Status}}' "$CID")" = "healthy" ]
+
+          # 1. Backup while service is initially running -> stops, backs up, verifies, restarts service
+          COMPOSE_PROJECT_NAME="$PS_PROJ" pwsh -NoProfile -File scripts/windows/Backup-CreatorOS.ps1 \
+            -BackupRoot "$PS_BKP_ROOT" -RetentionCount 5 \
+            -ComposeFile "$PS_OVERRIDE" -ServiceName creator-os -VolumeName "$PS_VOL" -ImageName creator-os:ci
+
+          [ "$(docker inspect --format '{{.State.Running}}' "$CID")" = "true" ]
+          BKP_NAME="$(ls -1 "$PS_BKP_ROOT" | grep '^creator-os-backup-' | head -n 1)"
+          [ -n "$BKP_NAME" ]
+
+          # 2. Verify-CreatorOSBackup.ps1 passes on valid backup and fails on missing backup
+          pwsh -NoProfile -File scripts/windows/Verify-CreatorOSBackup.ps1 \
+            -BackupPathOrName "$BKP_NAME" -BackupRoot "$PS_BKP_ROOT" -ImageName creator-os:ci
+
+          if pwsh -NoProfile -File scripts/windows/Verify-CreatorOSBackup.ps1 \
+            -BackupPathOrName "nonexistent-backup" -BackupRoot "$PS_BKP_ROOT" -ImageName creator-os:ci 2>/dev/null; then
+            echo "Expected Verify-CreatorOSBackup.ps1 to fail on missing backup"
+            exit 1
+          fi
+
+          # 3. Backup while service is initially stopped -> leaves service stopped
+          docker compose -p "$PS_PROJ" -f "$PS_OVERRIDE" stop -t 30
+          [ "$(docker inspect --format '{{.State.Running}}' "$CID")" = "false" ]
+          COMPOSE_PROJECT_NAME="$PS_PROJ" pwsh -NoProfile -File scripts/windows/Backup-CreatorOS.ps1 \
+            -BackupRoot "$PS_BKP_ROOT" -RetentionCount 5 \
+            -ComposeFile "$PS_OVERRIDE" -ServiceName creator-os -VolumeName "$PS_VOL" -ImageName creator-os:ci
+          [ "$(docker inspect --format '{{.State.Running}}' "$CID")" = "false" ]
+
+          # 4. Restart service, test Restore-CreatorOS.ps1 -WhatIf, confirmation refusal, and -Force restore
+          docker compose -p "$PS_PROJ" -f "$PS_OVERRIDE" start
+          for i in $(seq 1 20); do
+            curl -fsS http://127.0.0.1:8080/readyz >/dev/null 2>&1 && break
+            sleep 1
+          done
+
+          COMPOSE_PROJECT_NAME="$PS_PROJ" pwsh -NoProfile -File scripts/windows/Restore-CreatorOS.ps1 \
+            -BackupName "$BKP_NAME" -BackupRoot "$PS_BKP_ROOT" \
+            -ComposeFile "$PS_OVERRIDE" -ServiceName creator-os -VolumeName "$PS_VOL" -ImageName creator-os:ci -WhatIf
+
+          if printf "NO\n" | COMPOSE_PROJECT_NAME="$PS_PROJ" pwsh -NoProfile -File scripts/windows/Restore-CreatorOS.ps1 \
+            -BackupName "$BKP_NAME" -BackupRoot "$PS_BKP_ROOT" \
+            -ComposeFile "$PS_OVERRIDE" -ServiceName creator-os -VolumeName "$PS_VOL" -ImageName creator-os:ci 2>/dev/null; then
+            echo "Expected Restore-CreatorOS.ps1 to abort without RESTORE confirmation"
+            exit 1
+          fi
+
+          COMPOSE_PROJECT_NAME="$PS_PROJ" pwsh -NoProfile -File scripts/windows/Restore-CreatorOS.ps1 \
+            -BackupName "$BKP_NAME" -BackupRoot "$PS_BKP_ROOT" \
+            -ComposeFile "$PS_OVERRIDE" -ServiceName creator-os -VolumeName "$PS_VOL" -ImageName creator-os:ci -Force
+
+          # Verify pre-restore snapshot preserved, source backup intact, and /readyz is ready=true
+          docker exec "$CID" sh -c 'ls -d /app/.data/.pre-restore-* >/dev/null'
+          test -d "${PS_BKP_ROOT}/${BKP_NAME}"
+          curl -fsS http://127.0.0.1:8080/readyz | node -e "const r = JSON.parse(require('fs').readFileSync(0,'utf8')); if (r.ready !== true) process.exit(1);"
+          echo "PowerShell Backup/Verify/Restore wrapper suite passed."
+
       - name: Cleanup temporary CI Docker resources
         if: always()
         run: |
