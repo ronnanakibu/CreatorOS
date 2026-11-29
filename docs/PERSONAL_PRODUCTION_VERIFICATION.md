@@ -65,8 +65,10 @@ Tested with both `./node_modules/.bin/tsx server.ts` and `bun run server.ts` (ma
 
 | Check | Status | Notes |
 | --- | :---: | --- |
-| `Dockerfile`, `compose.prod.yaml`, `.dockerignore` authored & reviewed | **PASS** | Multi-stage `oven/bun:1.4.4-slim`, non-root `appuser` (`1001:1001`), `STOPSIGNAL SIGTERM`, `/health` `HEALTHCHECK`, `127.0.0.1:8080:8080` binding, persistent `/app/.data` volume, `CMD ["bun", "run", "server.ts"]` verified natively under Bun `1.4.4`. |
-| `docker build` / `docker compose -f compose.prod.yaml up -d --build` | **`NOT_PROVISIONED`** | `docker` binary/daemon is unavailable in this sandbox. Owner must run `docker compose -f compose.prod.yaml up -d --build` on their target host and verify `/healthz` & `/readyz` before going live. |
+| `Dockerfile` non-root user (`1001:1001`) portable remediation | **REMEDIATED (STATICALLY VERIFIED)** | Replaced Debian-missing `addgroup`/`adduser` with portable `groupadd`/`useradd` (with `addgroup`/`adduser` fallback), explicit `/app/.data` & `/app/.data/storage` ownership `1001:1001`, and `USER 1001:1001`. |
+| `.env.production.example` + `.gitignore` + `.dockerignore` | **PASS** | Template created with all v2.4 production variables and placeholder secrets; `.gitignore` unignores `!.env.production.example`; `.dockerignore` permits template while excluding `.env` / `.env.*`; `validateProductionConfig()` returned `{"valid":true,"errors":[],"warnings":[]}`. |
+| `compose.prod.yaml` & docs port alignment (`127.0.0.1:8080:8080`) | **PASS** | Aligned `compose.prod.yaml` host port binding to `127.0.0.1:8080:8080`, added `stop_grace_period: 30s`, and aligned `README.md` + `docs/PERSONAL_PRODUCTION_DEPLOYMENT.md` (including Windows PowerShell Docker Desktop guide). |
+| `docker build -t creator-os:2.4-personal .` / `docker compose -f compose.prod.yaml config` / live container runtime | **`NOT_PROVISIONED`** | `docker` CLI/daemon is not installed on this Windows verification host (`docker` command not found). Must be verified on GitHub Actions CI or the owner's Docker Desktop host before going live. |
 
 ---
 

@@ -165,7 +165,119 @@ After HTTPS is live, open `APP_URL` in your browser and confirm:
 
 ---
 
-## 6. Direct Host Deployment (Alternative to Docker)
+## 6. Windows Local Docker Desktop Deployment (PowerShell)
+
+Use this section when running Creator OS `2.4.0-personal` on a **Windows desktop** with Docker Desktop (Linux containers / WSL 2 backend). All commands below use **PowerShell** and a persistent Docker named volume (`creator_os_data`) so Linux `chmod`/`chown`, Bash scripts, and `cron` are not required on the Windows host.
+
+### 6.1 Verify Docker Desktop & Daemon Status
+
+```powershell
+Get-Command docker | Select-Object Source
+docker --version
+docker compose version
+docker info --format "{{.ServerVersion}}"
+```
+
+If `docker` is missing or `docker info` fails, install/start **Docker Desktop for Windows** with the WSL 2 backend enabled before continuing.
+
+### 6.2 Create `.env.production` Safely in PowerShell
+
+```powershell
+Copy-Item .env.production.example .env.production
+```
+
+Generate two independent 64-hex-character secrets using the .NET cryptographic RNG:
+
+```powershell
+function New-HexSecret {
+  $bytes = New-Object byte[] 32
+  $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+  $rng.GetBytes($bytes)
+  $rng.Dispose()
+  return ($bytes | ForEach-Object { $_.ToString('x2') }) -join ''
+}
+
+"SESSION_SECRET=$(New-HexSecret)"
+"TOKEN_ENCRYPTION_KEY_1=$(New-HexSecret)"
+```
+
+Edit `.env.production` and replace `SESSION_SECRET`, `TOKEN_ENCRYPTION_KEYS={"1":"<paste-second-secret>"}`, and `APP_URL`.
+- For HTTPS via Cloudflare Tunnel, Tailscale Serve, or local Caddy for Windows, set `APP_URL="https://creator.yourdomain.example"` and `TRUST_PROXY="1"`.
+- For temporary localhost-only HTTP testing without a TLS proxy, set `APP_URL="http://127.0.0.1:8080"`, `TRUST_PROXY="false"`, and `ALLOW_HTTP_APP_URL_IN_PROD="true"`.
+
+### 6.3 Start, Inspect Logs, Check Health & Stop
+
+```powershell
+# Build image and start container using persistent Docker named volume (creator_os_data)
+docker compose -f compose.prod.yaml up -d --build
+
+# Check container status and recent logs
+docker compose -f compose.prod.yaml ps
+docker compose -f compose.prod.yaml logs --tail=50 creator-os
+
+# Verify health, readiness, and locked-down auth config on localhost:8080
+Invoke-RestMethod -Uri http://127.0.0.1:8080/healthz
+Invoke-RestMethod -Uri http://127.0.0.1:8080/readyz
+Invoke-RestMethod -Uri http://127.0.0.1:8080/api/v1/auth/config
+
+# Graceful stop (preserves creator_os_data volume; NEVER pass -v unless wiping data)
+docker compose -f compose.prod.yaml stop
+```
+
+### 6.4 Bootstrap Owner Account on Windows
+
+```powershell
+docker compose -f compose.prod.yaml exec `
+  -e OWNER_EMAIL="you@yourdomain.example" `
+  -e OWNER_PASSWORD="Use-A-Strong-Unique-Password-2026!" `
+  -e OWNER_NAME="Your Name" `
+  -e OWNER_WORKSPACE_NAME="Your Studio Name" `
+  creator-os bun run scripts/bootstrap-owner.ts
+```
+
+### 6.5 Windows Backup & Restore (Docker Named Volume)
+
+Create a host backup directory and run the built-in backup script inside a temporary container against the `creator_os_data` volume:
+
+```powershell
+New-Item -ItemType Directory -Force -Path .\backups | Out-Null
+
+# Create a verified full backup (store.json + storage/ + manifest.json)
+docker run --rm `
+  -v creator_os_data:/data:ro `
+  -v "${PWD}\backups:/backups" `
+  creator-os:2.4-personal `
+  bun run scripts/backup.ts --data-dir /data --backup-dir /backups --retain 14
+```
+
+To verify a backup without touching live data:
+
+```powershell
+$BackupName = "creator-os-backup-<TIMESTAMP>"
+docker run --rm `
+  -v "${PWD}\backups:/backups:ro" `
+  creator-os:2.4-personal `
+  bun run scripts/restore.ts --backup-dir "/backups/$BackupName" --verify-only
+```
+
+To restore into `creator_os_data` (always stop the running container first):
+
+```powershell
+docker compose -f compose.prod.yaml stop
+
+docker run --rm `
+  -v creator_os_data:/data `
+  -v "${PWD}\backups:/backups:ro" `
+  creator-os:2.4-personal `
+  bun run scripts/restore.ts --backup-dir "/backups/$BackupName" --target-dir /data
+
+docker compose -f compose.prod.yaml up -d
+Invoke-RestMethod -Uri http://127.0.0.1:8080/readyz
+```
+
+---
+
+## 7. Direct Host Deployment (Linux Alternative to Docker)
 
 If running directly on a Linux host without Docker:
 
@@ -182,7 +294,7 @@ Run it under a process supervisor (e.g., `systemd`) configured with `KillSignal=
 
 ---
 
-## 7. Backups & Verified Restore Procedures
+## 8. Backups & Verified Restore Procedures (Linux)
 
 Full-instance backups capture `store.json`, all uploaded media files under `storage/`, and a SHA-256 `manifest.json`.
 
@@ -237,7 +349,7 @@ Recommended daily cron job (03:15 local time):
 
 ---
 
-## 8. Safe Upgrades & Rollback
+## 9. Safe Upgrades & Rollback
 
 1. Take a fresh backup before upgrading (`./scripts/backup.sh ...`).
 2. Pull the new revision and rebuild:
@@ -249,7 +361,7 @@ Recommended daily cron job (03:15 local time):
 
 ---
 
-## 9. Rotating Token Encryption Keys
+## 10. Rotating Token Encryption Keys
 
 To rotate AES-256-GCM keys without breaking existing encrypted social tokens:
 
@@ -263,7 +375,7 @@ To rotate AES-256-GCM keys without breaking existing encrypted social tokens:
 
 ---
 
-## 10. Optional Integrations (Disabled by Default)
+## 11. Optional Integrations (Disabled by Default)
 
 Creator OS does not require any external API credentials to run. Whenever you decide to enable optional integrations later:
 

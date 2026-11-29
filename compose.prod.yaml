@@ -6,6 +6,7 @@ services:
     image: creator-os:2.4-personal
     container_name: creator-os
     restart: unless-stopped
+    stop_grace_period: 30s
     env_file:
       - .env.production
     environment:
@@ -21,7 +22,7 @@ services:
       AI_GLOBAL_KILL_SWITCH: "true"
     # Bind strictly to localhost so an HTTPS reverse proxy (Caddy/Nginx/Cloudflare Tunnel/Tailscale) terminates TLS
     ports:
-      - "127.0.0.1:3000:8080"
+      - "127.0.0.1:8080:8080"
     volumes:
       - creator_os_data:/app/.data
     security_opt:
