@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import { buildContentSecurityPolicy } from '../middleware/security';
 import {
   applyManualMetadataEdit,
+  buildDeterministicMetadataFromScript,
   buildHandoffDocuments,
+  checkProjectFactLedgerReadiness,
   computeScriptBeatsDuration,
   createDefaultScriptBeats,
   createEmptyMetadataFields,
@@ -14,7 +16,15 @@ import {
   validateManualPublishReadiness,
   validatePlatformMetadata,
 } from './domainLogic';
-import type { ContentProject, Idea, PlatformVariant, PublishJob, StoryboardScene } from '../../shared/domain';
+import type {
+  ContentProject,
+  Idea,
+  PlatformVariant,
+  PublishJob,
+  ResearchClaim,
+  ScriptVersion,
+  StoryboardScene,
+} from '../../shared/domain';
 
 test('estimateSpeechDurationSec calculates speaking duration accurately from WPM', () => {
   assert.equal(estimateSpeechDurationSec('', 150), 0);
@@ -233,4 +243,53 @@ test('CSP relaxes only for the Vite dev server, never for production or nonce re
     if (previousEnv === undefined) delete process.env.NODE_ENV;
     else process.env.NODE_ENV = previousEnv;
   }
+});
+
+test('Fact Ledger readiness blocks publishing when any project claim is not VERIFIED', () => {
+  const emptyCheck = checkProjectFactLedgerReadiness([]);
+  assert.equal(emptyCheck.ok, true);
+
+  const mixedClaims = [
+    { id: 'c1', verificationStatus: 'VERIFIED' },
+    { id: 'c2', verificationStatus: 'UNVERIFIED' },
+  ] as ResearchClaim[];
+  const blocked = checkProjectFactLedgerReadiness(mixedClaims);
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.code, 'UNVERIFIED_CLAIMS_BLOCKED');
+  assert.equal(blocked.verified, 1);
+  assert.equal(blocked.total, 2);
+
+  const allVerified = checkProjectFactLedgerReadiness([
+    { id: 'c1', verificationStatus: 'VERIFIED' },
+    { id: 'c2', verificationStatus: 'VERIFIED' },
+  ] as ResearchClaim[]);
+  assert.equal(allVerified.ok, true);
+});
+
+test('buildDeterministicMetadataFromScript composes title, caption, and default hashtags without AI', () => {
+  const beats = createDefaultScriptBeats();
+  beats[0].narration = 'Chat yang barusan kamu kirim mungkin lewat dasar laut.';
+  beats[6].narration = 'Jadi internet itu bukan awan. Dia punya alamat.';
+
+  const draft = buildDeterministicMetadataFromScript({
+    project: {
+      id: 'p1',
+      title: 'Kenapa internet kamu lewat dasar laut?',
+      summary: 'Ringkasan kabel laut.',
+    } as ContentProject,
+    scriptVersion: { id: 's1', beats } as ScriptVersion,
+    platform: 'youtube',
+    workspaceDefaults: {
+      contentAssistanceMode: 'MANUAL',
+      metadataAuthoringMode: 'MANUAL',
+      mediaIntakeMode: 'MANUAL_UPLOAD',
+      publishingDeliveryMode: 'MANUAL_UPLOAD',
+      defaultHashtags: '#teknologi #sains',
+    },
+  });
+
+  assert.equal(draft.title, 'Kenapa internet kamu lewat dasar laut?');
+  assert.ok(draft.captionDescription.includes('dasar laut'));
+  assert.ok(draft.captionDescription.includes('#teknologi #sains'));
+  assert.deepEqual(draft.hashtags, ['#teknologi', '#sains']);
 });

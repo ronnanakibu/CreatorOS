@@ -186,6 +186,39 @@ export async function executeNextBackgroundJob(options: {
         message: summary,
         actionUrl: '/publishing',
       });
+
+      // Optional auto-cleanup of uploaded video file once all non-cancelled jobs for this asset finish
+      const ws = state.workspaces.find((w) => w.id === job.workspaceId);
+      if (ws?.defaults.autoDeleteAssetAfterPublish && outcome.finalStatus === 'PUBLISHED_API' && pubJob.assetId) {
+        const linkedAsset = state.assets.find(
+          (a) => a.id === pubJob.assetId && a.workspaceId === job.workspaceId && !a.deletedAt
+        );
+        const hasPendingSiblingJobs = state.publishJobs.some(
+          (other) =>
+            other.workspaceId === job.workspaceId &&
+            other.assetId === pubJob.assetId &&
+            other.id !== pubJob.id &&
+            other.status !== 'PUBLISHED_API' &&
+            other.status !== 'MANUALLY_PUBLISHED' &&
+            other.status !== 'CANCELLED'
+        );
+        if (linkedAsset && !hasPendingSiblingJobs) {
+          const deleted = await getObjectStorageAdapter().deleteObject(linkedAsset.storageRelPath);
+          if (deleted) {
+            linkedAsset.deletedAt = new Date().toISOString();
+            appendAuditEvent(state, {
+              workspaceId: job.workspaceId,
+              actorId: job.createdBy,
+              actorEmail: 'system-worker@creator-os.local',
+              action: 'ASSET_AUTO_DELETED_AFTER_PUBLISH',
+              entityType: 'asset',
+              entityId: linkedAsset.id,
+              summary: `Auto-deleted video file "${linkedAsset.originalName}" after all platforms finished publishing.`,
+              metadata: { assetId: linkedAsset.id, publishJobId: pubJob.id },
+            });
+          }
+        }
+      }
     } else if (job.type === 'ANALYTICS_SYNC') {
       const connection = state.socialConnections.find(
         (c) =>

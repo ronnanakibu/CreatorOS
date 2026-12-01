@@ -9,9 +9,12 @@ import type {
   PlatformMetadataFields,
   PlatformVariant,
   PublishJob,
+  ResearchClaim,
   ScriptBeat,
   ScriptBeatType,
+  ScriptVersion,
   StoryboardScene,
+  WorkspaceModeDefaults,
 } from '../../shared/domain';
 
 export const DEFAULT_SCRIPT_BEAT_ORDER: Array<{
@@ -313,6 +316,72 @@ export function validatePlatformMetadata(
   }
 
   return issues;
+}
+
+export function checkProjectFactLedgerReadiness(claims: ResearchClaim[]): {
+  ok: boolean;
+  total: number;
+  verified: number;
+  unverifiedCount: number;
+  code: string | null;
+  message: string | null;
+} {
+  const total = claims.length;
+  const verified = claims.filter((c) => c.verificationStatus === 'VERIFIED').length;
+  const unverifiedCount = total - verified;
+  if (total > 0 && unverifiedCount > 0) {
+    return {
+      ok: false,
+      total,
+      verified,
+      unverifiedCount,
+      code: 'UNVERIFIED_CLAIMS_BLOCKED',
+      message: `${unverifiedCount} dari ${total} klaim belum terverifikasi. Verifikasi semua klaim di Fact Ledger sebelum publish.`,
+    };
+  }
+  return { ok: true, total, verified, unverifiedCount: 0, code: null, message: null };
+}
+
+export function buildDeterministicMetadataFromScript(input: {
+  project: ContentProject;
+  scriptVersion: ScriptVersion | null;
+  platform: PlatformKey;
+  workspaceDefaults?: WorkspaceModeDefaults;
+  existing?: PlatformMetadataFields;
+}): PlatformMetadataFields {
+  const base = input.existing ? { ...input.existing } : createEmptyMetadataFields(input.platform);
+  const hookBeat = input.scriptVersion?.beats.find((b) => b.type === 'HOOK')?.narration?.trim();
+  const payoffBeat = input.scriptVersion?.beats.find((b) => b.type === 'PAYOFF')?.narration?.trim();
+  const endingBeat = input.scriptVersion?.beats.find((b) => b.type === 'ENDING_CTA')?.narration?.trim();
+
+  const defaultHashtags = (input.workspaceDefaults?.defaultHashtags || '')
+    .split(/[\s,]+/)
+    .map((h) => h.trim())
+    .filter(Boolean)
+    .map((h) => (h.startsWith('#') ? h : `#${h}`));
+
+  const fallbackHashtags = ['#edukasi', '#penjelasan'];
+  const hashtags = defaultHashtags.length > 0 ? defaultHashtags : base.hashtags.length > 0 ? base.hashtags : fallbackHashtags;
+
+  const titleCandidate = (input.project.title || hookBeat || 'Video Baru').trim().slice(0, 100);
+  const summaryParts = [
+    hookBeat || input.project.summary,
+    payoffBeat && payoffBeat !== hookBeat ? payoffBeat : '',
+  ]
+    .map((s) => s?.trim())
+    .filter(Boolean);
+  const captionBody = summaryParts.join(' ').trim() || input.project.title;
+  const hashtagTail = hashtags.join(' ');
+  const fullCaption = hashtagTail ? `${captionBody} ${hashtagTail}`.trim() : captionBody;
+
+  return {
+    ...base,
+    title: titleCandidate,
+    captionDescription:
+      input.platform === 'youtube' ? fullCaption.slice(0, 5000) : fullCaption.slice(0, 2200),
+    hashtags,
+    ctaText: endingBeat || base.ctaText,
+  };
 }
 
 export function validateManualPublishReadiness(

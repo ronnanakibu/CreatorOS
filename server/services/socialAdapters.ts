@@ -12,7 +12,10 @@ import {
 import { decryptSecretToken, encryptSecretToken } from '../auth/crypto';
 import type { DatabaseState } from '../store/repository';
 import { newId } from '../store/repository';
-import { validatePlatformMetadata } from './domainLogic';
+import {
+  checkProjectFactLedgerReadiness,
+  validatePlatformMetadata,
+} from './domainLogic';
 import {
   getMetaGraphApiVersion,
   getPlatformOAuthCallbackUrl,
@@ -231,6 +234,19 @@ export function validateOfficialPublishPreflight(params: {
   const project = state.projects.find((p) => p.id === job.projectId && p.workspaceId === workspaceId);
   if (!project) {
     throw new SocialAdapterError('PROJECT_NOT_FOUND', 'Linked project not found in this workspace.', 404, false);
+  }
+
+  const projectClaims = state.researchClaims.filter(
+    (c) => c.workspaceId === workspaceId && c.projectId === project.id
+  );
+  const factCheck = checkProjectFactLedgerReadiness(projectClaims);
+  if (!factCheck.ok) {
+    throw new SocialAdapterError(
+      factCheck.code || 'UNVERIFIED_CLAIMS_BLOCKED',
+      factCheck.message || 'Unverified claims block publishing.',
+      400,
+      false
+    );
   }
 
   const connection = state.socialConnections.find(

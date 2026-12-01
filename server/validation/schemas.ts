@@ -35,6 +35,9 @@ export const updateWorkspaceSchema = z.object({
       metadataAuthoringMode: metadataAuthoringModeSchema.optional(),
       mediaIntakeMode: z.enum(['MANUAL_UPLOAD', 'EXTERNAL_AUTOMATION']).optional(),
       publishingDeliveryMode: publishingDeliveryModeSchema.optional(),
+      autoDeleteAssetAfterPublish: z.boolean().optional(),
+      defaultHashtags: z.string().trim().max(300).optional(),
+      captionToneNotes: z.string().trim().max(500).optional(),
     })
     .optional(),
 });

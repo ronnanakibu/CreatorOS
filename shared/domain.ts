@@ -26,6 +26,9 @@ export interface WorkspaceModeDefaults {
   metadataAuthoringMode: MetadataAuthoringMode;
   mediaIntakeMode: MediaIntakeMode;
   publishingDeliveryMode: PublishingDeliveryMode;
+  autoDeleteAssetAfterPublish?: boolean;
+  defaultHashtags?: string;
+  captionToneNotes?: string;
 }
 
 export interface WorkspaceQuotaConfig {
