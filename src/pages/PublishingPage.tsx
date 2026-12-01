@@ -31,7 +31,7 @@ import type {
 } from '../../shared/domain';
 import { AppShell } from '../components/AppShell';
 import { useAuth } from '../context/AuthContext';
-import { apiRequest, ApiError, buildApiUrl, downloadAuthenticatedBlob, uploadAssetWithProgress } from '../lib/api';
+import { apiRequest, ApiError, downloadAuthenticatedBlob, resolveApiUrl, uploadAssetWithProgress } from '../lib/api';
 
 type ProjectSummary = ContentProject & {
   claimsCount?: number;
@@ -298,7 +298,7 @@ export function PublishingPage() {
     apiRequest<{ url: string }>(`/workspaces/${activeWorkspace.id}/assets/${selectedAssetId}/access-url`)
       .then((res) => {
         if (!mounted) return;
-        setVideoStreamUrl(buildApiUrl(res.url));
+        setVideoStreamUrl(resolveApiUrl(res.url));
       })
       .catch(() => {
         if (mounted) setVideoStreamUrl(null);
@@ -742,6 +742,11 @@ export function PublishingPage() {
                 controls
                 playsInline
                 preload="metadata"
+                onError={() =>
+                  setVideoUploadError(
+                    'Video gagal dimuat di pratinjau browser (cek codec MP4 H.264 / WebM atau muat ulang halaman).'
+                  )
+                }
                 className="w-full h-full object-cover bg-[#0B1622]"
               />
             ) : (
@@ -785,8 +790,12 @@ export function PublishingPage() {
                   />
                 </div>
 
-                {/* Bottom UI Safe Zone */}
-                <div className="bg-[#0B1622]/85 px-4 py-3 text-white space-y-1">
+                {/* Bottom UI Safe Zone (lifted above native video scrubber when video is loaded) */}
+                <div
+                  className={`bg-[#0B1622]/85 px-4 py-3 text-white space-y-1 ${
+                    videoStreamUrl ? 'mb-12' : ''
+                  }`}
+                >
                   <p className="text-xs font-semibold text-white">{activeChannelHandle}</p>
                   <p className="text-[11px] text-slate-200 leading-snug line-clamp-3">
                     {previewCaptionText || 'Caption video akan tampil di area ini.'}
@@ -795,6 +804,12 @@ export function PublishingPage() {
               </div>
             )}
           </div>
+
+          {videoStreamUrl && videoUploadError && (
+            <p role="alert" className="text-xs font-medium text-[#B91C1C]">
+              {videoUploadError}
+            </p>
+          )}
 
           <p className="text-[11px] text-slate-600 leading-relaxed">
             Area bergaris dan blok bawah adalah perkiraan bagian yang tertutup tombol {PLATFORM_LABELS[previewPlatform]}.

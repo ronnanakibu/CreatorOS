@@ -104,6 +104,10 @@ test('1. Frontend API URL helper normalizes base URL, paths, origins, and relati
     'https://creator-api.ronnproject.my.id/api/v1/auth/config'
   );
   assert.equal(
+    buildApiUrl('https://creator-api.ronnproject.my.id/api/v1/assets/stream?token=abc', 'https://creator-api.ronnproject.my.id/'),
+    'https://creator-api.ronnproject.my.id/api/v1/assets/stream?token=abc'
+  );
+  assert.equal(
     getApiOrigin('https://creator-api.ronnproject.my.id/'),
     'https://creator-api.ronnproject.my.id'
   );

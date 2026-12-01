@@ -41,6 +41,9 @@ export function getApiOrigin(baseOverride?: string): string {
 }
 
 export function buildApiUrl(path: string, baseOverride?: string): string {
+  if (/^https?:\/\//i.test(path)) {
+    return path;
+  }
   const base = getApiBaseUrl(baseOverride);
   const normalizedPath = path.startsWith('/') ? path : `/${path}`;
   const apiPath =
