@@ -170,6 +170,7 @@ export async function createServerApp(
       server: { middlewareMode: true },
       appType: 'spa',
     });
+    app.locals.viteDevServer = true;
     app.use(vite.middlewares);
 
     // Express 4 SPA fallback for client routes
