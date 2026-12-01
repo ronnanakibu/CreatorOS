@@ -11,6 +11,7 @@ process.env.STORAGE_DIR = tempStorageDir;
 
 import { createApiRouter } from '../routes/api';
 import { loadState, resetStateCacheForTests } from '../store/repository';
+import { createPlayableDemoMp4Fixture } from '../store/demoMp4Fixture';
 import { mapRetentionToActs, parseRetentionCurveInput } from './retentionMapper';
 import { getOrGenerateDailyCompanionPlan } from './companionService';
 import type { ContentProject, ScriptVersion } from '../../shared/domain';
@@ -327,4 +328,126 @@ test('HTTP endpoints: retention unavailability, manual import, and companion tod
   assert.ok(compRes.json.companion.headline);
   assert.ok(Array.isArray(compRes.json.companion.todayTasks));
   assert.ok(Array.isArray(compRes.json.companion.tomorrowDrafts));
+});
+
+test('cookie+CSRF video upload and multi-platform variant approval + publish job creation succeed', async () => {
+  const regRes = await fetch(`${baseUrl}/auth/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      email: 'upload-flow@studio.example',
+      password: 'StrongPassword123!',
+      displayName: 'Upload Flow User',
+      workspaceName: 'Upload Flow Studio',
+    }),
+  });
+  assert.equal(regRes.status, 201);
+  const regJson = (await regRes.json()) as {
+    csrfToken: string;
+    workspaces: Array<{ id: string }>;
+  };
+  const wsId = regJson.workspaces[0].id;
+  const setCookies =
+    typeof regRes.headers.getSetCookie === 'function' ? regRes.headers.getSetCookie() : [];
+  const cookieHeader = setCookies.map((c) => c.split(';')[0]).join('; ');
+  assert.ok(cookieHeader.includes('creator_os_session='), 'Session cookie must be issued');
+
+  // Create a project first
+  const projRes = await fetch(`${baseUrl}/workspaces/${wsId}/projects`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Cookie: cookieHeader,
+      'X-CSRF-Token': regJson.csrfToken,
+    },
+    body: JSON.stringify({
+      title: 'Kenapa sinyal hilang di terowongan',
+      summary: 'Penjelasan singkat soal gelombang radio',
+      targetDurationSec: 45,
+    }),
+  });
+  assert.equal(projRes.status, 201);
+  const projJson = (await projRes.json()) as { project: { id: string } };
+  const projectId = projJson.project.id;
+
+  // Missing X-CSRF-Token on cookie mutation is rejected 403
+  const fdMissingCsrf = new FormData();
+  fdMissingCsrf.append(
+    'file',
+    new Blob([new Uint8Array(createPlayableDemoMp4Fixture())], { type: 'video/mp4' }),
+    'test-vertical.mp4'
+  );
+  fdMissingCsrf.append('projectId', projectId);
+  fdMissingCsrf.append('assetType', 'MASTER_VIDEO');
+  fdMissingCsrf.append('platformTarget', 'all');
+  const blockedUpload = await fetch(`${baseUrl}/workspaces/${wsId}/assets/upload`, {
+    method: 'POST',
+    headers: { Cookie: cookieHeader },
+    body: fdMissingCsrf,
+  });
+  assert.equal(blockedUpload.status, 403);
+
+  // Valid cookie + X-CSRF-Token upload succeeds with 201 and returns Asset
+  const fdValid = new FormData();
+  fdValid.append(
+    'file',
+    new Blob([new Uint8Array(createPlayableDemoMp4Fixture())], { type: 'video/mp4' }),
+    'test-vertical.mp4'
+  );
+  fdValid.append('projectId', projectId);
+  fdValid.append('assetType', 'MASTER_VIDEO');
+  fdValid.append('platformTarget', 'all');
+  const okUpload = await fetch(`${baseUrl}/workspaces/${wsId}/assets/upload`, {
+    method: 'POST',
+    headers: {
+      Cookie: cookieHeader,
+      'X-CSRF-Token': regJson.csrfToken,
+    },
+    body: fdValid,
+  });
+  assert.equal(okUpload.status, 201);
+  const uploadJson = (await okUpload.json()) as { asset: { id: string; originalName: string } };
+  assert.equal(uploadJson.asset.originalName, 'test-vertical.mp4');
+
+  // Approve variants for youtube, instagram, tiktok and create publish jobs cleanly
+  for (const platform of ['youtube', 'instagram', 'tiktok'] as const) {
+    const varRes = await fetch(`${baseUrl}/workspaces/${wsId}/projects/${projectId}/variants/${platform}`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: cookieHeader,
+        'X-CSRF-Token': regJson.csrfToken,
+      },
+      body: JSON.stringify({
+        manual: {
+          title: 'Kenapa sinyal hilang di terowongan',
+          captionDescription: 'Penjelasan singkat soal gelombang radio #sains',
+          hashtags: ['#sains'],
+        },
+        approvalState: 'APPROVED',
+      }),
+    });
+    assert.equal(varRes.status, 200);
+    const varJson = (await varRes.json()) as { variant: { id: string; approvalState: string } };
+    assert.equal(varJson.variant.approvalState, 'APPROVED');
+
+    const jobRes = await fetch(`${baseUrl}/workspaces/${wsId}/publishing`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: cookieHeader,
+        'X-CSRF-Token': regJson.csrfToken,
+      },
+      body: JSON.stringify({
+        projectId,
+        platform,
+        deliveryMode: 'MANUAL_UPLOAD',
+        assetId: uploadJson.asset.id,
+        variantId: varJson.variant.id,
+        plannedDate: null,
+        timezone: 'Asia/Jakarta',
+      }),
+    });
+    assert.equal(jobRes.status, 201);
+  }
 });

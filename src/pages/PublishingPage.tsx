@@ -31,7 +31,7 @@ import type {
 } from '../../shared/domain';
 import { AppShell } from '../components/AppShell';
 import { useAuth } from '../context/AuthContext';
-import { apiRequest, ApiError, buildApiUrl, downloadAuthenticatedBlob, getAccessToken, getCsrfToken } from '../lib/api';
+import { apiRequest, ApiError, buildApiUrl, downloadAuthenticatedBlob, uploadAssetWithProgress } from '../lib/api';
 
 type ProjectSummary = ContentProject & {
   claimsCount?: number;
@@ -144,6 +144,8 @@ export function PublishingPage() {
 
   const [loading, setLoading] = useState(true);
   const [uploadingVideo, setUploadingVideo] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState(0);
+  const [videoUploadError, setVideoUploadError] = useState<string | null>(null);
   const [generatingFromScript, setGeneratingFromScript] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -341,6 +343,8 @@ export function PublishingPage() {
   const handleUploadVideoFile = async (file: File) => {
     if (!activeWorkspace) return;
     setUploadingVideo(true);
+    setUploadProgress(0);
+    setVideoUploadError(null);
     setError(null);
     setNotice(null);
     try {
@@ -350,34 +354,29 @@ export function PublishingPage() {
       fd.append('assetType', 'MASTER_VIDEO');
       fd.append('platformTarget', 'all');
 
-      const headers: Record<string, string> = {};
-      const token = getAccessToken();
-      if (token) headers.Authorization = `Bearer ${token}`;
-      const csrf = getCsrfToken();
-      if (csrf) headers['X-CSRF-Token'] = csrf;
-
-      const resp = await fetch(buildApiUrl(`/api/v1/workspaces/${activeWorkspace.id}/assets/upload`), {
-        method: 'POST',
-        credentials: 'include',
-        headers,
-        body: fd,
-      });
-      const json = (await resp.json().catch(() => ({}))) as {
-        asset?: Asset;
-        error?: { message?: string };
-      };
-      if (!resp.ok || !json.asset) {
-        throw new Error(json.error?.message || 'Upload video gagal.');
+      const res = await uploadAssetWithProgress<{ asset?: Asset }>(
+        activeWorkspace.id,
+        fd,
+        (pct) => setUploadProgress(pct)
+      );
+      if (!res?.asset) {
+        throw new Error('Upload video gagal (respons server kosong).');
       }
 
-      setAssets((prev) => [json.asset!, ...prev]);
-      setSelectedAssetId(json.asset.id);
+      setAssets((prev) => [res.asset!, ...prev.filter((a) => a.id !== res.asset!.id)]);
+      setSelectedAssetId(res.asset.id);
       setShowAssetPicker(false);
-      setNotice(`Video "${json.asset.originalName}" berhasil diunggah.`);
+      setNotice(`Video "${res.asset.originalName}" berhasil diunggah dan dipilih.`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Gagal mengunggah video.');
+      const msg = err instanceof ApiError || err instanceof Error ? err.message : 'Gagal mengunggah video.';
+      setVideoUploadError(msg);
+      setError(msg);
     } finally {
       setUploadingVideo(false);
+      setUploadProgress(0);
+      if (fileInputRef.current) {
+        fileInputRef.current.value = '';
+      }
     }
   };
 
@@ -401,7 +400,9 @@ export function PublishingPage() {
     }
   };
 
-  const persistDirtyVariants = async (): Promise<Record<PlatformKey, PlatformVariant | null>> => {
+  const ensureAndSaveSelectedVariants = async (
+    platformsToSave: PlatformKey[]
+  ): Promise<Record<PlatformKey, PlatformVariant | null>> => {
     const result: Record<PlatformKey, PlatformVariant | null> = {
       youtube: projectVariants.find((v) => v.platform === 'youtube') || null,
       instagram: projectVariants.find((v) => v.platform === 'instagram') || null,
@@ -409,21 +410,41 @@ export function PublishingPage() {
     };
     if (!activeWorkspace || !selectedProjectId) return result;
 
-    for (const p of PLATFORM_ORDER) {
-      if (!dirtyPlatforms[p]) continue;
+    const fallbackTitle = drafts.youtube.title.trim() || selectedProject?.title || '';
+    const fallbackCaption =
+      drafts.youtube.captionDescription.trim() ||
+      selectedProject?.summary?.trim() ||
+      fallbackTitle;
+
+    for (const p of platformsToSave) {
+      const existing = result[p];
+      const currentDraft = drafts[p];
+      const needsSync =
+        dirtyPlatforms[p] || !existing || existing.approvalState !== 'APPROVED';
+      if (!needsSync) continue;
+
+      const resolvedDraft: PlatformMetadataFields = {
+        ...currentDraft,
+        title: currentDraft.title.trim() || fallbackTitle,
+        captionDescription: currentDraft.captionDescription.trim() || fallbackCaption,
+      };
       const saved = await apiRequest<{ variant: PlatformVariant }>(
         `/workspaces/${activeWorkspace.id}/projects/${selectedProjectId}/variants/${p}`,
         {
           method: 'PATCH',
           body: {
-            manual: drafts[p],
+            manual: resolvedDraft,
             approvalState: 'APPROVED',
           },
         }
       );
       result[p] = saved.variant;
     }
-    setDirtyPlatforms({ youtube: false, instagram: false, tiktok: false });
+    setDirtyPlatforms((prev) => {
+      const next = { ...prev };
+      for (const p of platformsToSave) next[p] = false;
+      return next;
+    });
     return result;
   };
 
@@ -450,71 +471,81 @@ export function PublishingPage() {
     setPostUploadTikTokCaption(null);
 
     try {
-      const savedVariants = await persistDirtyVariants();
+      const savedVariants = await ensureAndSaveSelectedVariants(selectedPlatformsList);
       const plannedIso =
         scheduleMode === 'schedule' && scheduledDateTime
           ? new Date(scheduledDateTime).toISOString()
           : null;
 
       const summaryMsgs: string[] = [];
+      const failedMsgs: string[] = [];
+
       for (const p of selectedPlatformsList) {
-        const snap = platformStatusByKey[p];
-        const canOfficial =
-          !isDemoSession &&
-          Boolean(snap?.officialApiPublishingEnabled || (p === 'tiktok' && snap?.inboxUploadEnabled));
-        const deliveryMode = canOfficial ? 'OFFICIAL_API' : 'MANUAL_UPLOAD';
-        const tiktokPublishMode =
-          p === 'tiktok'
-            ? snap?.directPostEnabled
-              ? 'DIRECT_POST'
-              : 'INBOX_UPLOAD'
-            : undefined;
+        try {
+          const snap = platformStatusByKey[p];
+          const canOfficial =
+            !isDemoSession &&
+            Boolean(snap?.officialApiPublishingEnabled || (p === 'tiktok' && snap?.inboxUploadEnabled));
+          const deliveryMode = canOfficial ? 'OFFICIAL_API' : 'MANUAL_UPLOAD';
+          const tiktokPublishMode =
+            p === 'tiktok'
+              ? snap?.directPostEnabled
+                ? 'DIRECT_POST'
+                : 'INBOX_UPLOAD'
+              : undefined;
 
-        const created = await apiRequest<{ job: PublishJob }>(
-          `/workspaces/${activeWorkspace.id}/publishing`,
-          {
-            method: 'POST',
-            body: {
-              projectId: selectedProjectId,
-              platform: p,
-              deliveryMode,
-              assetId: selectedAssetId,
-              variantId: savedVariants[p]?.id || null,
-              plannedDate: plannedIso,
-              timezone: activeWorkspace.timezone || 'Asia/Jakarta',
-              tiktokPublishMode,
-            },
-          }
-        );
-
-        if (canOfficial) {
-          await apiRequest(
-            `/workspaces/${activeWorkspace.id}/publishing/${created.job.id}/execute-official`,
+          const created = await apiRequest<{ job: PublishJob }>(
+            `/workspaces/${activeWorkspace.id}/publishing`,
             {
               method: 'POST',
               body: {
-                userConfirmedLivePublish: true,
-                tiktokPrivacyLevel: p === 'tiktok' ? 'SELF_ONLY' : undefined,
+                projectId: selectedProjectId,
+                platform: p,
+                deliveryMode,
+                assetId: selectedAssetId,
+                variantId: savedVariants[p]?.id || null,
+                plannedDate: plannedIso,
+                timezone: activeWorkspace.timezone || 'Asia/Jakarta',
                 tiktokPublishMode,
-                scheduledAt: plannedIso || undefined,
               },
             }
           );
-          summaryMsgs.push(
-            p === 'tiktok' && tiktokPublishMode === 'INBOX_UPLOAD'
-              ? 'TikTok (masuk draft)'
-              : `${PLATFORM_LABELS[p]} (antrean API)`
-          );
-        } else {
-          await apiRequest(`/workspaces/${activeWorkspace.id}/publishing/${created.job.id}`, {
-            method: 'PATCH',
-            body: { status: 'READY_FOR_MANUAL_UPLOAD' },
-          });
-          summaryMsgs.push(`${PLATFORM_LABELS[p]} (siap upload manual / ZIP)`);
+
+          if (canOfficial) {
+            await apiRequest(
+              `/workspaces/${activeWorkspace.id}/publishing/${created.job.id}/execute-official`,
+              {
+                method: 'POST',
+                body: {
+                  userConfirmedLivePublish: true,
+                  tiktokPrivacyLevel: p === 'tiktok' ? 'SELF_ONLY' : undefined,
+                  tiktokPublishMode,
+                  scheduledAt: plannedIso || undefined,
+                },
+              }
+            );
+            summaryMsgs.push(
+              p === 'tiktok' && tiktokPublishMode === 'INBOX_UPLOAD'
+                ? 'TikTok (masuk draft)'
+                : `${PLATFORM_LABELS[p]} (antrean API)`
+            );
+          } else {
+            await apiRequest(`/workspaces/${activeWorkspace.id}/publishing/${created.job.id}`, {
+              method: 'PATCH',
+              body: { status: 'READY_FOR_MANUAL_UPLOAD' },
+            });
+            summaryMsgs.push(`${PLATFORM_LABELS[p]} (siap upload manual / ZIP)`);
+          }
+        } catch (platformErr) {
+          const detail =
+            platformErr instanceof ApiError
+              ? platformErr.message
+              : 'Gagal menyiapkan publish.';
+          failedMsgs.push(`${PLATFORM_LABELS[p]}: ${detail}`);
         }
       }
 
-      if (selectedTargets.tiktok) {
+      if (selectedTargets.tiktok && summaryMsgs.some((m) => m.startsWith('TikTok'))) {
         const ttCaption = [drafts.tiktok.captionDescription, drafts.tiktok.hashtags.join(' ')]
           .filter(Boolean)
           .join(' ')
@@ -522,12 +553,16 @@ export function PublishingPage() {
         if (ttCaption) setPostUploadTikTokCaption(ttCaption);
       }
 
-      setNotice(`Berhasil disiapkan untuk ${summaryMsgs.join(', ')}.`);
-      await loadWorkspaceOverview();
-      await loadProjectBundle();
+      if (summaryMsgs.length > 0) {
+        setNotice(`Berhasil disiapkan untuk ${summaryMsgs.join(', ')}.`);
+      }
+      if (failedMsgs.length > 0) {
+        setError(failedMsgs.join(' · '));
+      }
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Gagal menjalankan proses publish.');
     } finally {
+      await Promise.all([loadWorkspaceOverview(), loadProjectBundle()]);
       setSubmitting(false);
     }
   };
@@ -598,20 +633,27 @@ export function PublishingPage() {
 
   const previewCaptionText = drafts[previewPlatform].captionDescription || drafts[previewPlatform].title;
   const previewHeadlineText = drafts[previewPlatform].title || selectedProject?.title || 'Judul video kamu';
-  const uploadDisabled =
-    submitting || selectedPlatformsList.length === 0 || !selectedAssetId || hasUnverifiedClaims || !selectedProjectId;
+  const uploadDisabledReason = !selectedProjectId
+    ? 'Buat atau pilih konten proyek terlebih dahulu.'
+    : hasUnverifiedClaims
+      ? 'Verifikasi semua klaim di Fact Ledger sebelum upload.'
+      : !selectedAssetId
+        ? 'Pilih atau unggah file video terlebih dahulu.'
+        : selectedPlatformsList.length === 0
+          ? 'Centang minimal 1 platform tujuan.'
+          : null;
+  const uploadDisabled = submitting || Boolean(uploadDisabledReason);
 
   return (
     <AppShell fullBleed>
       <input
         ref={fileInputRef}
         type="file"
-        accept="video/mp4,video/webm,video/quicktime"
+        accept="video/mp4,video/webm,video/quicktime,video/x-m4v,.mp4,.mov,.webm,.m4v"
         className="sr-only"
         onChange={(e) => {
           const file = e.target.files?.[0];
           if (file) void handleUploadVideoFile(file);
-          e.target.value = '';
         }}
       />
 
@@ -678,11 +720,16 @@ export function PublishingPage() {
                   type="button"
                   disabled={uploadingVideo}
                   onClick={() => fileInputRef.current?.click()}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#2454D8] hover:bg-[#1D46B8] text-white text-xs font-semibold"
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#2454D8] hover:bg-[#1D46B8] text-white text-xs font-semibold disabled:opacity-60"
                 >
                   <Upload className="w-3.5 h-3.5" />
-                  <span>{uploadingVideo ? 'Mengunggah...' : 'Unggah video'}</span>
+                  <span>{uploadingVideo ? `Mengunggah (${uploadProgress}%)...` : 'Unggah video'}</span>
                 </button>
+                {videoUploadError && (
+                  <p role="alert" className="text-[11px] text-[#FCA5A5] leading-snug">
+                    {videoUploadError}
+                  </p>
+                )}
               </div>
             )}
 
@@ -753,7 +800,7 @@ export function PublishingPage() {
                   onClick={() => fileInputRef.current?.click()}
                   className="text-xs font-semibold text-[#2454D8] hover:underline"
                 >
-                  {uploadingVideo ? 'Mengunggah...' : '+ Unggah baru'}
+                  {uploadingVideo ? `Mengunggah (${uploadProgress}%)...` : '+ Unggah baru'}
                 </button>
               </div>
               {videoAssets.length > 0 && (
@@ -860,11 +907,16 @@ export function PublishingPage() {
                   type="button"
                   disabled={uploadingVideo}
                   onClick={() => fileInputRef.current?.click()}
-                  className="px-3.5 py-2 rounded-lg bg-[#2454D8] text-white text-xs font-semibold"
+                  className="px-3.5 py-2 rounded-lg bg-[#2454D8] text-white text-xs font-semibold disabled:opacity-60"
                 >
-                  {uploadingVideo ? 'Mengunggah...' : 'Unggah'}
+                  {uploadingVideo ? `Mengunggah (${uploadProgress}%)...` : 'Unggah'}
                 </button>
               </div>
+              {videoUploadError && (
+                <p role="alert" className="text-xs font-medium text-[#B91C1C]">
+                  {videoUploadError}
+                </p>
+              )}
             </div>
           </div>
 
@@ -1129,16 +1181,28 @@ export function PublishingPage() {
               </div>
             </fieldset>
 
-            <button
-              type="button"
-              disabled={uploadDisabled}
-              onClick={handlePublishAll}
-              className="w-full md:w-auto px-7 py-3.5 rounded-xl bg-[#2454D8] hover:bg-[#1D46B8] disabled:bg-slate-400 disabled:cursor-not-allowed text-white font-display text-sm font-bold transition-colors shadow-xs"
-            >
-              {submitting
-                ? 'Memproses...'
-                : `Upload ke ${selectedPlatformsList.length} platform`}
-            </button>
+            <div className="flex flex-col md:items-end gap-1.5 w-full md:w-auto">
+              <button
+                type="button"
+                disabled={uploadDisabled}
+                onClick={handlePublishAll}
+                className="w-full md:w-auto px-7 py-3.5 rounded-xl bg-[#2454D8] hover:bg-[#1D46B8] disabled:bg-slate-400 disabled:cursor-not-allowed text-white font-display text-sm font-bold transition-colors shadow-xs"
+              >
+                {submitting
+                  ? 'Memproses...'
+                  : `Upload ke ${selectedPlatformsList.length} platform`}
+              </button>
+              {uploadDisabledReason && (
+                <p className="text-[11px] font-medium text-slate-600 md:text-right">
+                  {uploadDisabledReason}
+                </p>
+              )}
+              {error && (
+                <p role="alert" className="text-xs font-semibold text-[#B91C1C] md:text-right max-w-md">
+                  {error}
+                </p>
+              )}
+            </div>
           </div>
 
           {/* Existing Handoffs & Background Queue (Compact) */}
