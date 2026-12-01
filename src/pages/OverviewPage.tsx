@@ -34,6 +34,22 @@ interface TodayTaskItem {
   ctaTo: string;
 }
 
+interface DailyCompanionPlan {
+  dateKey: string;
+  generatedAt: string;
+  source: 'OPENROUTER' | 'RULE_BASED' | 'RULE_BASED_FALLBACK';
+  model: string | null;
+  cached: boolean;
+  dailyAttemptsUsed: number;
+  dailyAttemptsCap: number;
+  headline: string;
+  todaySummary: string;
+  todayTasks: TodayTaskItem[];
+  tomorrowDrafts: string[];
+  attentionNote: string;
+  attentionHref: string;
+}
+
 function formatIndonesianDate(date = new Date()): string {
   try {
     return new Intl.DateTimeFormat('id-ID', {
@@ -52,6 +68,7 @@ export function OverviewPage() {
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
   const [projects, setProjects] = useState<ProjectWithCounts[]>([]);
   const [ideas, setIdeas] = useState<Idea[]>([]);
+  const [companion, setCompanion] = useState<DailyCompanionPlan | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -93,14 +110,18 @@ export function OverviewPage() {
     setLoading(true);
     setError(null);
     try {
-      const [ovRes, projRes, ideaRes] = await Promise.all([
+      const [ovRes, projRes, ideaRes, compRes] = await Promise.all([
         apiRequest<OverviewResponse>(`/workspaces/${activeWorkspace.id}/overview`),
         apiRequest<{ projects: ProjectWithCounts[] }>(`/workspaces/${activeWorkspace.id}/projects`),
         apiRequest<{ ideas: Idea[] }>(`/workspaces/${activeWorkspace.id}/ideas`),
+        apiRequest<{ companion: DailyCompanionPlan }>(
+          `/workspaces/${activeWorkspace.id}/companion/today`
+        ).catch(() => null),
       ]);
       setOverview(ovRes);
       setProjects(projRes.projects);
       setIdeas(ideaRes.ideas);
+      setCompanion(compRes?.companion ?? null);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Gagal memuat Beranda.');
     } finally {
@@ -211,9 +232,11 @@ export function OverviewPage() {
     return list.slice(0, 4);
   }, [pipelineColumns]);
 
-  const completedCount = todayTasks.filter((task) => completedTaskIds[task.id]).length;
+  const effectiveTasks =
+    companion && companion.todayTasks.length > 0 ? companion.todayTasks : todayTasks;
+  const completedCount = effectiveTasks.filter((task) => completedTaskIds[task.id]).length;
   const readyCount = pipelineColumns.siap.length;
-  const headline =
+  const fallbackHeadline =
     readyCount === 1
       ? 'Satu video siap terbit.'
       : readyCount > 1
@@ -221,8 +244,9 @@ export function OverviewPage() {
         : projects.length > 0
           ? `${projects.length} proyek aktif di pipeline.`
           : 'Mulai ide video pertamamu.';
+  const headline = companion?.headline || fallbackHeadline;
 
-  const tomorrowDrafts = useMemo(() => {
+  const fallbackTomorrowDrafts = useMemo(() => {
     const items: string[] = [];
     if (pipelineColumns.naskah[0]) {
       items.push(`Rekam suara naskah “${pipelineColumns.naskah[0].title}”.`);
@@ -235,6 +259,29 @@ export function OverviewPage() {
     }
     return items;
   }, [pipelineColumns]);
+  const tomorrowDrafts =
+    companion && companion.tomorrowDrafts.length > 0
+      ? companion.tomorrowDrafts
+      : fallbackTomorrowDrafts;
+
+  const todaySummary =
+    companion?.todaySummary ||
+    (readyCount > 0
+      ? 'Video yang sudah lengkap klaimnya didahulukan ke Publish. Setelah itu, bereskan klaim atau naskah yang menahan antrean.'
+      : 'Fokus bereskan verifikasi klaim di Fact Ledger dan lanjutkan penulisan naskah.');
+
+  const attentionNote =
+    companion?.attentionNote ||
+    'Pantau di adegan mana penonton mulai turun pada 28 hari terakhir supaya struktur Hook dan Konflik video berikutnya makin tajam.';
+  const attentionHref = companion?.attentionHref || '/analytics';
+
+  const companionSourceLabel = overview?.workspace.isDemo
+    ? 'Data contoh DEMO · disusun aturan'
+    : companion?.source === 'OPENROUTER'
+      ? `Usulan AI (${companion.model || 'OpenRouter'}) · maks 1x/hari`
+      : companion?.source === 'RULE_BASED_FALLBACK'
+        ? 'Disusun aturan pipeline (OpenRouter dialihkan)'
+        : 'Disusun otomatis dari aturan pipeline';
 
   return (
     <AppShell>
@@ -246,11 +293,7 @@ export function OverviewPage() {
           </h1>
           <div className="md:text-right text-xs text-slate-600">
             <p className="font-semibold text-[#111A24]">{formatIndonesianDate()}</p>
-            <p>
-              {overview?.aiProvider.enabled
-                ? `Ringkasan dibantu ${overview.aiProvider.providerName || 'AI'}`
-                : 'Disusun otomatis dari status pipeline workspace'}
-            </p>
+            <p>{companionSourceLabel}</p>
           </div>
         </div>
 
@@ -271,15 +314,11 @@ export function OverviewPage() {
             <div className="flex items-baseline justify-between gap-3">
               <h2 className="font-display text-base font-bold text-[#F8FAFC]">Hari ini</h2>
               <span className="text-xs font-mono text-slate-400">
-                {completedCount} dari {todayTasks.length} selesai
+                {completedCount} dari {effectiveTasks.length} selesai
               </span>
             </div>
 
-            <p className="text-xs text-slate-300 leading-relaxed">
-              {readyCount > 0
-                ? 'Video yang sudah lengkap klaimnya didahulukan ke Publish. Setelah itu, bereskan klaim atau naskah yang menahan antrean.'
-                : 'Fokus bereskan verifikasi klaim di Fact Ledger dan lanjutkan penulisan naskah.'}
-            </p>
+            <p className="text-xs text-slate-300 leading-relaxed">{todaySummary}</p>
 
             {loading ? (
               <div className="space-y-3 pt-2">
@@ -289,7 +328,7 @@ export function OverviewPage() {
               </div>
             ) : (
               <div className="divide-y divide-slate-700/70 pt-1">
-                {todayTasks.map((task) => {
+                {effectiveTasks.map((task) => {
                   const done = Boolean(completedTaskIds[task.id]);
                   return (
                     <div
@@ -340,7 +379,7 @@ export function OverviewPage() {
                 ))}
               </div>
               <p className="text-[11px] text-slate-500">
-                Disusun ulang otomatis sesuai progres yang kamu selesaikan hari ini.
+                Pendamping hanya memberi usulan prioritas, tidak mempublish atau menghapus konten.
               </p>
             </section>
 
@@ -349,11 +388,9 @@ export function OverviewPage() {
               className="bg-white rounded-xl border border-slate-200 p-5 space-y-2.5 shadow-xs"
             >
               <h2 className="font-display text-sm font-bold text-[#111A24]">Yang diperhatikan</h2>
-              <p className="text-xs text-slate-600 leading-relaxed">
-                Pantau di adegan mana penonton mulai turun pada 28 hari terakhir supaya struktur Hook dan Konflik video berikutnya makin tajam.
-              </p>
+              <p className="text-xs text-slate-600 leading-relaxed">{attentionNote}</p>
               <Link
-                to="/analytics"
+                to={attentionHref}
                 className="inline-block text-xs font-bold text-[#2454D8] hover:underline"
               >
                 Lihat kurvanya

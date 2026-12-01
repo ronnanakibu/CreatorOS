@@ -727,6 +727,7 @@ export interface AIUsageLog {
   outputTokens: number | null;
   status: 'SUCCESS' | 'ERROR' | 'BLOCKED';
   errorCode: string | null;
+  outputSnapshot?: unknown;
   createdAt: string;
 }
 

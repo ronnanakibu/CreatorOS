@@ -40,6 +40,14 @@ import {
   summarizeAnalyticsSnapshots,
   type EngagementFormulaId,
 } from '../services/analyticsService';
+import { getOrGenerateDailyCompanionPlan } from '../services/companionService';
+import {
+  createRetentionBatchRecord,
+  extractStoredRetentionBatches,
+  getDemoRetentionSample,
+  mapRetentionToActs,
+  parseRetentionCurveInput,
+} from '../services/retentionMapper';
 import { applyManualMetadataEdit } from '../services/domainLogic';
 import {
   createBackgroundJobRecord,
@@ -1399,6 +1407,183 @@ export function registerV22WorkspaceRoutes(
       deduplicated: queuedJobs.every((q) => q.deduplicated),
       skippedPlatforms,
     });
+  });
+
+  // Retention Mapper: maps YouTube Studio retention curve points onto storytelling acts (Hook/Konflik/Reveal/Payoff)
+  wsRouter.get(
+    '/analytics/retention',
+    requirePermission('analytics:read'),
+    (req: WorkspaceAuthRequest, res) => {
+      const wsId = req.workspace!.id;
+      const state = loadState();
+      const requestedProjectId =
+        typeof req.query.projectId === 'string' && req.query.projectId.trim()
+          ? req.query.projectId.trim()
+          : null;
+
+      const wsProjects = state.projects
+        .filter((p) => p.workspaceId === wsId)
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+      const storedCurves = extractStoredRetentionBatches(state.rawAnalyticsBatches, wsId);
+
+      const matchedCurve = requestedProjectId
+        ? storedCurves.find((c) => c.payload.projectId === requestedProjectId) || null
+        : storedCurves[0] || null;
+
+      const targetProject =
+        (requestedProjectId && wsProjects.find((p) => p.id === requestedProjectId)) ||
+        (matchedCurve?.payload.projectId &&
+          wsProjects.find((p) => p.id === matchedCurve.payload.projectId)) ||
+        wsProjects[0] ||
+        null;
+
+      const latestScript = targetProject
+        ? state.scriptVersions
+            .filter((s) => s.workspaceId === wsId && s.projectId === targetProject.id)
+            .sort((a, b) => b.versionNumber - a.versionNumber)[0] || null
+        : null;
+
+      let retention;
+      if (matchedCurve) {
+        retention = mapRetentionToActs({
+          project: targetProject,
+          scriptVersion: latestScript,
+          points: matchedCurve.payload.points,
+          provenance: 'MANUAL_IMPORT',
+          observedAt: matchedCurve.batch.importedAt,
+          videoTitleOverride: matchedCurve.payload.videoTitle,
+        });
+      } else if (req.workspace!.isDemo) {
+        retention = getDemoRetentionSample(targetProject, latestScript);
+      } else {
+        retention = {
+          projectId: targetProject?.id || null,
+          videoTitle: targetProject?.title || 'Belum ada kurva retensi',
+          platform: 'youtube' as const,
+          durationSec: targetProject?.targetDurationSec || 48,
+          provenance: 'UNAVAILABLE' as const,
+          observedAt: null,
+          points: [],
+          segments: [],
+          worstSegment: null,
+        };
+      }
+
+      // Per-platform 28-day table (never sums views across platforms)
+      const snapshots = state.analyticsSnapshots.filter((s) => s.workspaceId === wsId);
+      const perPlatform = (['youtube', 'instagram', 'tiktok'] as PlatformKey[]).map((plat) => {
+        const sum = summarizeAnalyticsSnapshots(snapshots, 'ALL_INTERACTIONS_PER_VIEW', plat);
+        return {
+          platform: plat,
+          views: sum.totalViews,
+          likes: sum.totalLikes,
+          comments: sum.totalComments,
+          shares: sum.totalShares,
+          latestObservedAt: sum.latestObservedAt,
+          snapshotCount: sum.snapshotCount,
+        };
+      });
+
+      return res.json({
+        retention,
+        perPlatform,
+        projects: wsProjects.map((p) => ({ id: p.id, title: p.title, targetDurationSec: p.targetDurationSec })),
+        importedCurvesCount: storedCurves.length,
+      });
+    }
+  );
+
+  wsRouter.post(
+    '/analytics/retention/import',
+    requirePermission('analytics:import'),
+    (req: WorkspaceAuthRequest, res) => {
+      const wsId = req.workspace!.id;
+      const body = (req.body || {}) as {
+        format?: unknown;
+        projectId?: unknown;
+        videoTitle?: unknown;
+        content?: unknown;
+      };
+      const format = body.format === 'json' ? 'json' : 'csv';
+      const content = typeof body.content === 'string' ? body.content : '';
+      const projectId =
+        typeof body.projectId === 'string' && body.projectId.trim() ? body.projectId.trim() : null;
+
+      if (!content.trim()) {
+        return sendError(res, 400, 'VALIDATION_ERROR', 'Tempelkan isi CSV/JSON retensi terlebih dahulu.');
+      }
+
+      const state = loadState();
+      const project = projectId
+        ? state.projects.find((p) => p.id === projectId && p.workspaceId === wsId) || null
+        : null;
+      if (projectId && !project) {
+        return sendError(res, 404, 'PROJECT_NOT_FOUND', 'Proyek tidak ditemukan di workspace ini.');
+      }
+
+      try {
+        const points = parseRetentionCurveInput(format, content);
+        const videoTitle =
+          (typeof body.videoTitle === 'string' && body.videoTitle.trim()) ||
+          project?.title ||
+          'Video YouTube';
+
+        const batch = createRetentionBatchRecord({
+          workspaceId: wsId,
+          projectId: project?.id || null,
+          videoTitle,
+          importedBy: req.authUser!.id,
+          points,
+        });
+        state.rawAnalyticsBatches.unshift(batch);
+
+        appendAuditEvent(state, {
+          workspaceId: wsId,
+          actorId: req.authUser!.id,
+          actorEmail: req.authUser!.email,
+          action: 'RETENTION_CURVE_IMPORTED',
+          entityType: 'analytics',
+          entityId: batch.id,
+          summary: `Imported YouTube retention curve (${points.length} points) for "${videoTitle}".`,
+          metadata: { projectId: project?.id || null, pointCount: points.length },
+        });
+        saveState(state);
+
+        const latestScript = project
+          ? state.scriptVersions
+              .filter((s) => s.workspaceId === wsId && s.projectId === project.id)
+              .sort((a, b) => b.versionNumber - a.versionNumber)[0] || null
+          : null;
+
+        const mapped = mapRetentionToActs({
+          project,
+          scriptVersion: latestScript,
+          points,
+          provenance: 'MANUAL_IMPORT',
+          observedAt: batch.importedAt,
+          videoTitleOverride: videoTitle,
+        });
+        return res.status(201).json({ retention: mapped, batchId: batch.id });
+      } catch (err) {
+        return sendError(
+          res,
+          400,
+          'RETENTION_IMPORT_ERROR',
+          err instanceof Error ? err.message : 'Gagal membaca data retensi.'
+        );
+      }
+    }
+  );
+
+  // Beranda AI Companion: max 1 OpenRouter call/day per workspace with deterministic rule-based fallback
+  wsRouter.get('/companion/today', async (req: WorkspaceAuthRequest, res) => {
+    const state = loadState();
+    const plan = await getOrGenerateDailyCompanionPlan({
+      state,
+      workspace: req.workspace!,
+      userId: req.authUser!.id,
+    });
+    return res.json({ companion: plan });
   });
 
   // =========================================================================
