@@ -56,6 +56,7 @@ interface ProjectBundleResponse {
 }
 
 type MetadataTabKey = 'all' | PlatformKey;
+type TikTokPrivacyLevel = 'SELF_ONLY' | 'MUTUAL_FOLLOW_FRIENDS' | 'PUBLIC_TO_EVERYONE';
 
 const PLATFORM_ORDER: PlatformKey[] = ['youtube', 'instagram', 'tiktok'];
 
@@ -63,6 +64,18 @@ const PLATFORM_LABELS: Record<PlatformKey, string> = {
   youtube: 'YouTube',
   instagram: 'Instagram',
   tiktok: 'TikTok',
+};
+
+const VISIBILITY_LABELS: Record<'PUBLIC' | 'UNLISTED' | 'PRIVATE', string> = {
+  PUBLIC: 'Publik',
+  UNLISTED: 'Tidak Publik (Unlisted)',
+  PRIVATE: 'Pribadi (Private)',
+};
+
+const TIKTOK_PRIVACY_LABELS: Record<TikTokPrivacyLevel, string> = {
+  SELF_ONLY: 'Hanya Saya / Privat (SELF_ONLY)',
+  MUTUAL_FOLLOW_FRIENDS: 'Teman Saling Ikuti',
+  PUBLIC_TO_EVERYONE: 'Semua Orang (Publik)',
 };
 
 function formatFileSize(bytes: number): string {
@@ -141,6 +154,9 @@ export function PublishingPage() {
   });
   const [scheduleMode, setScheduleMode] = useState<'now' | 'schedule'>('now');
   const [scheduledDateTime, setScheduledDateTime] = useState('');
+  const [showAdvancedMeta, setShowAdvancedMeta] = useState(false);
+  const [tiktokPrivacyLevel, setTiktokPrivacyLevel] = useState<TikTokPrivacyLevel>('SELF_ONLY');
+  const [tiktokPublishModeChoice, setTiktokPublishModeChoice] = useState<'AUTO' | 'INBOX_UPLOAD' | 'DIRECT_POST'>('AUTO');
 
   const [loading, setLoading] = useState(true);
   const [uploadingVideo, setUploadingVideo] = useState(false);
@@ -316,8 +332,9 @@ export function PublishingPage() {
   }, [channels, selectedProject]);
 
   const activeMetaFieldPlatform: PlatformKey = metaTab === 'all' ? 'youtube' : metaTab;
-  const currentTitle = drafts[activeMetaFieldPlatform].title;
-  const currentCaption = drafts[activeMetaFieldPlatform].captionDescription;
+  const currentDraft = drafts[activeMetaFieldPlatform];
+  const currentTitle = currentDraft.title;
+  const currentCaption = currentDraft.captionDescription;
 
   const updateMetadataField = (field: 'title' | 'captionDescription', value: string) => {
     const targets: PlatformKey[] = metaTab === 'all' ? PLATFORM_ORDER : [metaTab];
@@ -330,6 +347,22 @@ export function PublishingPage() {
           if (parsedTags.length > 0) updated.hashtags = parsedTags;
         }
         next[p] = updated;
+      }
+      return next;
+    });
+    setDirtyPlatforms((prev) => {
+      const next = { ...prev };
+      for (const p of targets) next[p] = true;
+      return next;
+    });
+  };
+
+  const updateMetadataPatch = (patch: Partial<PlatformMetadataFields>) => {
+    const targets: PlatformKey[] = metaTab === 'all' ? PLATFORM_ORDER : [metaTab];
+    setDrafts((prev) => {
+      const next = { ...prev };
+      for (const p of targets) {
+        next[p] = { ...next[p], ...patch };
       }
       return next;
     });
@@ -489,9 +522,11 @@ export function PublishingPage() {
           const deliveryMode = canOfficial ? 'OFFICIAL_API' : 'MANUAL_UPLOAD';
           const tiktokPublishMode =
             p === 'tiktok'
-              ? snap?.directPostEnabled
-                ? 'DIRECT_POST'
-                : 'INBOX_UPLOAD'
+              ? tiktokPublishModeChoice !== 'AUTO'
+                ? tiktokPublishModeChoice
+                : snap?.directPostEnabled
+                  ? 'DIRECT_POST'
+                  : 'INBOX_UPLOAD'
               : undefined;
 
           const created = await apiRequest<{ job: PublishJob }>(
@@ -518,7 +553,7 @@ export function PublishingPage() {
                 method: 'POST',
                 body: {
                   userConfirmedLivePublish: true,
-                  tiktokPrivacyLevel: p === 'tiktok' ? 'SELF_ONLY' : undefined,
+                  tiktokPrivacyLevel: p === 'tiktok' ? tiktokPrivacyLevel : undefined,
                   tiktokPublishMode,
                   scheduledAt: plannedIso || undefined,
                 },
@@ -1087,6 +1122,180 @@ export function PublishingPage() {
                   <span className="font-mono tabular-nums">{currentCaption.length} karakter</span>
                 </div>
               </div>
+
+              {/* Visibilitas & Pengaturan Platform */}
+              <div className="pt-2 border-t border-slate-100 grid grid-cols-1 sm:grid-cols-2 gap-3 items-end">
+                {metaTab === 'tiktok' ? (
+                  <>
+                    <div>
+                      <label htmlFor="pub-tiktok-privacy" className="block text-xs font-semibold text-[#111A24] mb-1">
+                        Visibilitas TikTok
+                      </label>
+                      <select
+                        id="pub-tiktok-privacy"
+                        value={tiktokPrivacyLevel}
+                        onChange={(e) => {
+                          const val = e.target.value as TikTokPrivacyLevel;
+                          setTiktokPrivacyLevel(val);
+                          updateMetadataPatch({
+                            visibility: val === 'PUBLIC_TO_EVERYONE' ? 'PUBLIC' : val === 'MUTUAL_FOLLOW_FRIENDS' ? 'UNLISTED' : 'PRIVATE',
+                          });
+                        }}
+                        className="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white text-xs text-[#111A24] focus:border-[#2454D8] focus:outline-none"
+                      >
+                        {(['SELF_ONLY', 'MUTUAL_FOLLOW_FRIENDS', 'PUBLIC_TO_EVERYONE'] as TikTokPrivacyLevel[]).map(
+                          (lvl) => (
+                            <option key={lvl} value={lvl}>
+                              {TIKTOK_PRIVACY_LABELS[lvl]}
+                            </option>
+                          )
+                        )}
+                      </select>
+                    </div>
+                    <div>
+                      <label htmlFor="pub-tiktok-mode" className="block text-xs font-semibold text-[#111A24] mb-1">
+                        Mode kirim TikTok
+                      </label>
+                      <select
+                        id="pub-tiktok-mode"
+                        value={tiktokPublishModeChoice}
+                        onChange={(e) =>
+                          setTiktokPublishModeChoice(e.target.value as 'AUTO' | 'INBOX_UPLOAD' | 'DIRECT_POST')
+                        }
+                        className="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white text-xs text-[#111A24] focus:border-[#2454D8] focus:outline-none"
+                      >
+                        <option value="AUTO">Otomatis (Masuk Draft jika belum diaudit)</option>
+                        <option value="INBOX_UPLOAD">Masuk Draft TikTok (Inbox Upload)</option>
+                        <option value="DIRECT_POST">Direct Post (Privat SELF_ONLY jika belum audit)</option>
+                      </select>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div>
+                      <label htmlFor="pub-meta-visibility" className="block text-xs font-semibold text-[#111A24] mb-1">
+                        Visibilitas {metaTab === 'all' ? '(Semua Platform)' : PLATFORM_LABELS[metaTab]}
+                      </label>
+                      <select
+                        id="pub-meta-visibility"
+                        value={currentDraft.visibility}
+                        onChange={(e) => {
+                          const vis = e.target.value as 'PUBLIC' | 'UNLISTED' | 'PRIVATE';
+                          updateMetadataPatch({ visibility: vis });
+                          if (metaTab === 'all') {
+                            setTiktokPrivacyLevel(
+                              vis === 'PUBLIC'
+                                ? 'PUBLIC_TO_EVERYONE'
+                                : vis === 'UNLISTED'
+                                  ? 'MUTUAL_FOLLOW_FRIENDS'
+                                  : 'SELF_ONLY'
+                            );
+                          }
+                        }}
+                        className="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white text-xs text-[#111A24] focus:border-[#2454D8] focus:outline-none"
+                      >
+                        {(['PUBLIC', 'UNLISTED', 'PRIVATE'] as const).map((v) => (
+                          <option key={v} value={v}>
+                            {VISIBILITY_LABELS[v]}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    {(metaTab === 'youtube' || metaTab === 'all') && (
+                      <label className="flex items-center gap-2.5 px-3 py-2 rounded-lg border border-slate-200 bg-[#F8FAFC] text-xs text-[#111A24] cursor-pointer min-h-[36px]">
+                        <input
+                          type="checkbox"
+                          checked={currentDraft.madeForKids}
+                          onChange={(e) => updateMetadataPatch({ madeForKids: e.target.checked })}
+                          className="w-4 h-4 rounded accent-[#2454D8]"
+                        />
+                        <span>Dibuat untuk anak-anak (YouTube COPPA)</span>
+                      </label>
+                    )}
+                  </>
+                )}
+              </div>
+
+              {/* Opsi Tambahan Collapsible */}
+              <div className="pt-1">
+                <button
+                  type="button"
+                  onClick={() => setShowAdvancedMeta((prev) => !prev)}
+                  className="text-xs font-semibold text-[#2454D8] hover:underline"
+                >
+                  {showAdvancedMeta
+                    ? 'Sembunyikan opsi tambahan'
+                    : 'Opsi tambahan (Kata kunci, kategori, komentar pin, CTA)'}
+                </button>
+
+                {showAdvancedMeta && (
+                  <div className="mt-3 pt-3 border-t border-slate-100 grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label htmlFor="pub-meta-keywords" className="block text-xs font-semibold text-[#111A24] mb-1">
+                        Kata kunci / Tags (pisahkan koma)
+                      </label>
+                      <input
+                        id="pub-meta-keywords"
+                        type="text"
+                        value={currentDraft.keywordsTags.join(', ')}
+                        onChange={(e) =>
+                          updateMetadataPatch({
+                            keywordsTags: e.target.value
+                              .split(',')
+                              .map((s) => s.trim())
+                              .filter(Boolean),
+                          })
+                        }
+                        placeholder="kabel laut, internet, edukasi"
+                        className="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white text-xs text-[#111A24] focus:border-[#2454D8] focus:outline-none"
+                      />
+                    </div>
+
+                    <div>
+                      <label htmlFor="pub-meta-category" className="block text-xs font-semibold text-[#111A24] mb-1">
+                        Kategori / Audiens
+                      </label>
+                      <input
+                        id="pub-meta-category"
+                        type="text"
+                        value={currentDraft.categoryOrAudience}
+                        onChange={(e) => updateMetadataPatch({ categoryOrAudience: e.target.value })}
+                        placeholder="Education"
+                        className="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white text-xs text-[#111A24] focus:border-[#2454D8] focus:outline-none"
+                      />
+                    </div>
+
+                    <div>
+                      <label htmlFor="pub-meta-cta" className="block text-xs font-semibold text-[#111A24] mb-1">
+                        CTA penutup
+                      </label>
+                      <input
+                        id="pub-meta-cta"
+                        type="text"
+                        value={currentDraft.ctaText}
+                        onChange={(e) => updateMetadataPatch({ ctaText: e.target.value })}
+                        placeholder="Tulis di komentar topik berikutnya"
+                        className="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white text-xs text-[#111A24] focus:border-[#2454D8] focus:outline-none"
+                      />
+                    </div>
+
+                    <div>
+                      <label htmlFor="pub-meta-pin" className="block text-xs font-semibold text-[#111A24] mb-1">
+                        Draf komentar disematkan (sumber / catatan)
+                      </label>
+                      <input
+                        id="pub-meta-pin"
+                        type="text"
+                        value={currentDraft.pinnedCommentDraft}
+                        onChange={(e) => updateMetadataPatch({ pinnedCommentDraft: e.target.value })}
+                        placeholder="Sumber riset: ..."
+                        className="w-full px-3 py-2 rounded-lg border border-slate-300 bg-white text-xs text-[#111A24] focus:border-[#2454D8] focus:outline-none"
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
             </div>
           </div>
 
@@ -1103,12 +1312,12 @@ export function PublishingPage() {
 
                 const desc =
                   p === 'youtube'
-                    ? 'Terbit langsung atau terjadwal'
+                    ? `Terbit langsung atau terjadwal · ${VISIBILITY_LABELS[drafts.youtube.visibility]}`
                     : p === 'instagram'
-                      ? 'Terbit sebagai Reels'
+                      ? `Terbit sebagai Reels · ${VISIBILITY_LABELS[drafts.instagram.visibility]}`
                       : canOfficial && !snap?.directPostEnabled
-                        ? 'Masuk draft, caption disalin lalu publish di HP'
-                        : 'Masuk draft / mode manual dengan ZIP + salin caption';
+                        ? `Masuk draft · ${TIKTOK_PRIVACY_LABELS[tiktokPrivacyLevel]}`
+                        : `Masuk draft / mode manual dengan ZIP · ${TIKTOK_PRIVACY_LABELS[tiktokPrivacyLevel]}`;
 
                 return (
                   <label
