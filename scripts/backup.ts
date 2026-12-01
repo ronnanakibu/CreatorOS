@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { getDataDir } from '../server/services/storage';
+import { verifyFullInstanceBackup } from './restore';
 
 export interface FullBackupMediaEntry {
   relPath: string;
@@ -22,11 +23,17 @@ export interface FullInstanceBackupManifest {
   totalMediaBytes: number;
 }
 
+export interface InvalidBackupCandidate {
+  name: string;
+  reason: string;
+}
+
 export interface FullBackupResult {
   backupDir: string;
   manifestPath: string;
   manifest: FullInstanceBackupManifest;
   prunedBackups: string[];
+  invalidCandidates: InvalidBackupCandidate[];
 }
 
 function sha256File(filePath: string): Promise<string> {
@@ -39,8 +46,33 @@ function sha256File(filePath: string): Promise<string> {
   });
 }
 
+function validateStorageRoot(dataDir: string, srcStorageDir: string): void {
+  if (!fs.existsSync(srcStorageDir)) return;
+  const rootLstat = fs.lstatSync(srcStorageDir);
+  if (rootLstat.isSymbolicLink()) {
+    throw new Error(`SYMLINK_IN_STORAGE_BLOCKED: Refusing to follow symlinked storage root at ${srcStorageDir}`);
+  }
+  if (!rootLstat.isDirectory()) {
+    throw new Error(`INVALID_STORAGE_ROOT: Expected directory at ${srcStorageDir}`);
+  }
+  const realDataDir = fs.realpathSync(dataDir);
+  const realStorageDir = fs.realpathSync(srcStorageDir);
+  if (realStorageDir !== realDataDir && !realStorageDir.startsWith(realDataDir + path.sep)) {
+    throw new Error(`STORAGE_BOUNDARY_VIOLATION: Storage root resolves outside DATA_DIR: ${srcStorageDir}`);
+  }
+}
+
 function walkFilesSafely(rootDir: string, currentDir: string = rootDir, acc: string[] = []): string[] {
   if (!fs.existsSync(currentDir)) return acc;
+  if (currentDir === rootDir) {
+    const rootLstat = fs.lstatSync(rootDir);
+    if (rootLstat.isSymbolicLink()) {
+      throw new Error(`SYMLINK_IN_STORAGE_BLOCKED: Refusing to follow symlinked storage root at ${rootDir}`);
+    }
+    if (!rootLstat.isDirectory()) {
+      throw new Error(`INVALID_STORAGE_ROOT: Expected directory at ${rootDir}`);
+    }
+  }
   const realRoot = fs.realpathSync(rootDir);
   const entries = fs.readdirSync(currentDir, { withFileTypes: true });
   for (const entry of entries) {
@@ -74,6 +106,16 @@ function writeFileAtomicFsync(filePath: string, content: string, mode = 0o600): 
   fs.renameSync(tmpPath, filePath);
 }
 
+export function parsePositiveRetentionCount(raw: unknown, source = 'retentionCount'): number {
+  const num = typeof raw === 'number' ? raw : Number(String(raw ?? '').trim());
+  if (!Number.isInteger(num) || num < 1) {
+    throw new Error(
+      `INVALID_RETENTION_COUNT: ${source} must be a positive integer (>= 1); received "${String(raw)}".`
+    );
+  }
+  return num;
+}
+
 /**
  * Creates a full verified backup of Creator OS DATA_DIR (store.json + all private storage/ media)
  * with SHA-256 manifest, strict permissions, and non-destructive retention pruning.
@@ -83,6 +125,11 @@ export async function createFullInstanceBackup(options: {
   backupRoot?: string;
   retentionCount?: number;
 } = {}): Promise<FullBackupResult> {
+  const retentionCount =
+    options.retentionCount !== undefined
+      ? parsePositiveRetentionCount(options.retentionCount, 'retentionCount')
+      : parsePositiveRetentionCount(process.env.BACKUP_RETENTION_COUNT || '14', 'BACKUP_RETENTION_COUNT');
+
   const dataDir = path.resolve(options.dataDir || getDataDir());
   const storePath = path.join(dataDir, 'store.json');
   if (!fs.existsSync(storePath)) {
@@ -130,6 +177,7 @@ export async function createFullInstanceBackup(options: {
 
     // 2. Copy all private storage media files and compute SHA-256 per file
     const srcStorageDir = path.join(dataDir, 'storage');
+    validateStorageRoot(dataDir, srcStorageDir);
     const destStorageDir = path.join(stagingDir, 'storage');
     const mediaFiles: FullBackupMediaEntry[] = [];
     let totalMediaBytes = 0;
@@ -191,25 +239,42 @@ export async function createFullInstanceBackup(options: {
       // ignore
     }
 
-    // 5. Non-destructive retention pruning (always keep at least 1 verified good backup)
-    const retentionCount = Math.max(
-      1,
-      options.retentionCount ?? Number(process.env.BACKUP_RETENTION_COUNT || '14')
-    );
+    // 5. Verify newly generated backup integrity BEFORE pruning any older backups
+    await verifyFullInstanceBackup(finalDir);
+
+    // 6. Non-destructive retention pruning:
+    //    - Validate every candidate with verifyFullInstanceBackup()
+    //    - Count ONLY fully verified backups toward retention quota
+    //    - Preserve malformed/corrupt candidates for investigation (reported in invalidCandidates)
+    //    - Never prune finalDir or leave < 1 verified good backup
+    const effectiveRetention = Math.max(1, retentionCount);
     const prunedBackups: string[] = [];
-    const existingDirs = fs
+    const invalidCandidates: InvalidBackupCandidate[] = [];
+    const candidateDirs = fs
       .readdirSync(backupRoot, { withFileTypes: true })
       .filter((d) => d.isDirectory() && d.name.startsWith('creator-os-backup-'))
-      .map((d) => ({
-        name: d.name,
-        fullPath: path.join(backupRoot, d.name),
-        hasManifest: fs.existsSync(path.join(backupRoot, d.name, 'manifest.json')),
-      }))
-      .filter((d) => d.hasManifest)
       .sort((a, b) => b.name.localeCompare(a.name));
 
-    if (existingDirs.length > retentionCount) {
-      const toRemove = existingDirs.slice(retentionCount);
+    const verifiedDirs: Array<{ name: string; fullPath: string }> = [];
+    for (const entry of candidateDirs) {
+      const fullPath = path.join(backupRoot, entry.name);
+      if (fullPath === finalDir) {
+        verifiedDirs.push({ name: entry.name, fullPath });
+        continue;
+      }
+      try {
+        await verifyFullInstanceBackup(fullPath);
+        verifiedDirs.push({ name: entry.name, fullPath });
+      } catch (verifyErr) {
+        invalidCandidates.push({
+          name: entry.name,
+          reason: verifyErr instanceof Error ? verifyErr.message : String(verifyErr),
+        });
+      }
+    }
+
+    if (verifiedDirs.length > effectiveRetention) {
+      const toRemove = verifiedDirs.slice(effectiveRetention).filter((d) => d.fullPath !== finalDir);
       for (const old of toRemove) {
         fs.rmSync(old.fullPath, { recursive: true, force: true });
         prunedBackups.push(old.name);
@@ -221,6 +286,7 @@ export async function createFullInstanceBackup(options: {
       manifestPath: path.join(finalDir, 'manifest.json'),
       manifest,
       prunedBackups,
+      invalidCandidates,
     };
   } catch (err) {
     // Clean up failed staging directory without touching any prior backups
@@ -244,8 +310,13 @@ async function main() {
       dataDir = args[++i];
     } else if (args[i] === '--backup-dir' && args[i + 1]) {
       backupRoot = args[++i];
-    } else if (args[i] === '--retention' && args[i + 1]) {
-      retentionCount = Number(args[++i]);
+    } else if (args[i] === '--retention' || args[i] === '--retain') {
+      const val = args[i + 1];
+      if (!val) {
+        throw new Error(`INVALID_RETENTION_COUNT: ${args[i]} requires a positive integer value.`);
+      }
+      retentionCount = parsePositiveRetentionCount(val, args[i]);
+      i++;
     }
   }
 
@@ -259,6 +330,7 @@ async function main() {
         mediaCount: result.manifest.mediaFiles.length,
         totalMediaBytes: result.manifest.totalMediaBytes,
         prunedBackups: result.prunedBackups,
+        invalidCandidates: result.invalidCandidates,
       },
       null,
       2

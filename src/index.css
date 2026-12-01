@@ -1,118 +1,165 @@
 @import "tailwindcss";
 
 @theme {
-  --font-display: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
-  --font-sans: "DM Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-display: "Archivo", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-sans: "Archivo", -apple-system, BlinkMacSystemFont, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+:root {
+  --cos-canvas: #DDE3EA;
+  --cos-navy: #111A24;
+  --cos-navy-elevated: #1B2736;
+  --cos-surface: #FFFFFF;
+  --cos-subtle: #EDF1F5;
+  --cos-border: #CBD5E1;
+  --cos-ink: #111A24;
+  --cos-ink-secondary: #475569;
+  --cos-ink-muted: #64748B;
+  --cos-blue: #2454D8;
+  --cos-blue-hover: #1D46B8;
+  --cos-amber: #F2B729;
+  --cos-green: #15803D;
+  --cos-danger: #B91C1C;
+  --target-size: 24px;
+}
+
+@media (pointer: coarse) {
+  :root {
+    --target-size: 44px;
+  }
 }
 
 @layer base {
   html {
-    background-color: #0D1015;
-    color: #F3F5F7;
+    background-color: var(--cos-canvas);
+    color: var(--cos-ink);
     font-family: var(--font-sans);
-    color-scheme: dark;
+    color-scheme: light;
+    scroll-padding-bottom: calc(4rem + env(safe-area-inset-bottom, 0px));
   }
 
-  h1, h2, h3, h4 {
+  h1, h2, h3 {
     font-family: var(--font-display);
     text-wrap: balance;
+    letter-spacing: -0.02em;
   }
 
-  h1 {
-    letter-spacing: -0.01em;
+  p, li {
+    text-wrap: pretty;
   }
 
   body {
     margin: 0;
     min-height: 100vh;
-    background-color: #0D1015;
-    color: #F3F5F7;
+    background-color: var(--cos-canvas);
+    color: var(--cos-ink);
+    overflow-wrap: break-word;
+  }
+
+  img, video {
+    max-inline-size: 100%;
+    block-size: auto;
+  }
+
+  :where(a, code) {
+    overflow-wrap: anywhere;
   }
 
   *:focus-visible {
-    outline: 2px solid #8B7CFF;
+    outline: 2px solid var(--cos-blue);
     outline-offset: 2px;
   }
 }
 
-/* Polished Light Editorial Theme Override */
-html[data-theme="light"] {
-  color-scheme: light;
-  background-color: #F5F7FA;
-  color: #111827;
-}
-
-html[data-theme="light"] body {
-  background-color: #F5F7FA;
-  color: #111827;
-}
-
-html[data-theme="light"] .bg-\[\#0D1015\],
-html[data-theme="light"] .bg-\[\#0D1015\]\/95 {
-  background-color: #F5F7FA !important;
-}
-
-html[data-theme="light"] .bg-\[\#11151C\] {
-  background-color: #FFFFFF !important;
-}
-
-html[data-theme="light"] .bg-\[\#151A22\] {
-  background-color: #FFFFFF !important;
-}
-
-html[data-theme="light"] .bg-\[\#1B222D\],
-html[data-theme="light"] .bg-\[\#1B222D\]\/60 {
-  background-color: #EEF2F7 !important;
-}
-
-html[data-theme="light"] .border-\[\#2A3340\],
-html[data-theme="light"] .border-\[\#384354\],
-html[data-theme="light"] .divide-\[\#2A3340\] > :not([hidden]) ~ :not([hidden]) {
-  border-color: #D7DFEA !important;
-}
-
-html[data-theme="light"] .text-\[\#F3F5F7\] {
-  color: #111827 !important;
-}
-
-html[data-theme="light"] .text-\[\#A0AAB7\] {
-  color: #475569 !important;
-}
-
-html[data-theme="light"] .text-\[\#707C8C\] {
-  color: #64748B !important;
-}
-
-html[data-theme="light"] .text-\[\#FDE68A\] {
-  color: #92400E !important;
-}
-
-html[data-theme="light"] .bg-\[\#14241B\] {
-  background-color: #ECFDF5 !important;
-}
-
-html[data-theme="light"] .text-\[\#86EFAC\],
-html[data-theme="light"] .text-\[\#4ADE80\],
-html[data-theme="light"] .text-\[\#C8F36A\] {
-  color: #15803D !important;
-}
-
-html[data-theme="light"] .text-\[\#A598FF\] {
-  color: #5B21B6 !important;
-}
-
-html[data-theme="light"] .bg-\[\#2A161A\] {
-  background-color: #FEF2F2 !important;
-}
-
-html[data-theme="light"] .text-\[\#FCA5A5\],
-html[data-theme="light"] .text-\[\#F87171\] {
-  color: #B91C1C !important;
+/* Safe-zone hatched pattern for vertical 9:16 preview */
+.cos-safezone-hatch {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    rgba(255, 255, 255, 0.12) 0px,
+    rgba(255, 255, 255, 0.12) 2px,
+    transparent 2px,
+    transparent 9px
+  );
 }
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+/* Adapt legacy dark-only utility classes used by secondary sub-views so every route remains cohesive */
+.cos-editorial-root .bg-\[\#0D1015\],
+.cos-editorial-root .bg-\[\#0D1015\]\/95 {
+  background-color: #EDF1F5;
+}
+
+.cos-editorial-root .bg-\[\#11151C\],
+.cos-editorial-root .bg-\[\#151A22\] {
+  background-color: #FFFFFF;
+}
+
+.cos-editorial-root .bg-\[\#1B222D\],
+.cos-editorial-root .bg-\[\#1B222D\]\/60 {
+  background-color: #E5EBF1;
+}
+
+.cos-editorial-root .border-\[\#2A3340\],
+.cos-editorial-root .border-\[\#384354\],
+.cos-editorial-root .divide-\[\#2A3340\] > :not([hidden]) ~ :not([hidden]) {
+  border-color: #CBD5E1;
+}
+
+.cos-editorial-root .text-\[\#F3F5F7\] {
+  color: #111A24;
+}
+
+.cos-editorial-root .text-\[\#A0AAB7\] {
+  color: #475569;
+}
+
+.cos-editorial-root .text-\[\#707C8C\] {
+  color: #64748B;
+}
+
+.cos-editorial-root .text-\[\#8B7CFF\] {
+  color: #2454D8;
+}
+
+.cos-editorial-root .bg-\[\#8B7CFF\] {
+  background-color: #2454D8;
+  color: #FFFFFF;
+}
+
+.cos-editorial-root .hover\:bg-\[\#9D90FF\]:hover {
+  background-color: #1D46B8;
+}
+
+.cos-editorial-root .text-\[\#4ADE80\],
+.cos-editorial-root .text-\[\#86EFAC\],
+.cos-editorial-root .text-\[\#C8F36A\] {
+  color: #15803D;
+}
+
+.cos-editorial-root .bg-\[\#14241B\] {
+  background-color: #ECFDF5;
+}
+
+.cos-editorial-root .bg-\[\#2A161A\] {
+  background-color: #FEF2F2;
+}
+
+.cos-editorial-root .text-\[\#FCA5A5\],
+.cos-editorial-root .text-\[\#F87171\] {
+  color: #B91C1C;
+}
+
+.cos-editorial-root .text-\[\#FDE68A\] {
+  color: #92400E;
+}
+
+/* Preserve intended light text inside dark navy cards */
+.cos-navy-card .text-\[\#F8FAFC\] {
+  color: #F8FAFC;
 }
 
 @media (prefers-reduced-motion: reduce) {

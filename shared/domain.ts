@@ -26,6 +26,9 @@ export interface WorkspaceModeDefaults {
   metadataAuthoringMode: MetadataAuthoringMode;
   mediaIntakeMode: MediaIntakeMode;
   publishingDeliveryMode: PublishingDeliveryMode;
+  autoDeleteAssetAfterPublish?: boolean;
+  defaultHashtags?: string;
+  captionToneNotes?: string;
 }
 
 export interface WorkspaceQuotaConfig {
@@ -464,6 +467,23 @@ export interface EncryptedTokenEnvelope {
   keyVersion: number;
 }
 
+export type SocialAccountType =
+  | 'CHANNEL'
+  | 'PROFESSIONAL'
+  | 'PROFESSIONAL_CREATOR'
+  | 'PROFESSIONAL_BUSINESS'
+  | 'PERSONAL'
+  | 'CREATOR'
+  | 'UNKNOWN';
+
+export function isInstagramProfessionalAccountType(accountType?: string | null): boolean {
+  return (
+    accountType === 'PROFESSIONAL' ||
+    accountType === 'PROFESSIONAL_CREATOR' ||
+    accountType === 'PROFESSIONAL_BUSINESS'
+  );
+}
+
 export interface SocialConnectionRecord {
   id: string;
   workspaceId: string;
@@ -472,7 +492,7 @@ export interface SocialConnectionRecord {
   accountId: string;
   accountHandle: string;
   accountName: string;
-  accountType: 'CHANNEL' | 'PROFESSIONAL_CREATOR' | 'PROFESSIONAL_BUSINESS' | 'PERSONAL' | 'CREATOR' | 'UNKNOWN';
+  accountType: SocialAccountType;
   grantedScopes: string[];
   appAudited: boolean;
   encryptedAccessToken: EncryptedTokenEnvelope;
@@ -707,6 +727,7 @@ export interface AIUsageLog {
   outputTokens: number | null;
   status: 'SUCCESS' | 'ERROR' | 'BLOCKED';
   errorCode: string | null;
+  outputSnapshot?: unknown;
   createdAt: string;
 }
 

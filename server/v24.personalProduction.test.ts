@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { after, before, test } from 'node:test';
 import { createServerApp } from '../server';
-import { createFullInstanceBackup } from '../scripts/backup';
+import { createFullInstanceBackup, parsePositiveRetentionCount } from '../scripts/backup';
 import { bootstrapOwnerAccount } from '../scripts/bootstrap-owner';
-import { restoreFullInstanceBackup } from '../scripts/restore';
+import { restoreFullInstanceBackup, verifyFullInstanceBackup } from '../scripts/restore';
 import {
   isDemoAccessEnabled,
   isRegistrationEnabled,
@@ -322,7 +323,7 @@ test('v2.4 Security Config: fail-closed secrets, HTTPS APP_URL, DATA_DIR, deferr
 // 2. RBAC, LOG REDACTION, CSP, RATE LIMITER FAIL-SAFE, STORAGE SYMLINK SAFETY
 // ============================================================================
 
-test('v2.4 Hardening: ADMIN peer/self lock, log redaction, CSP without unsafe-inline, fail-safe rate limiter & symlink block', async () => {
+test('v2.4 Hardening: ADMIN peer/self lock, log redaction, CSP without unsafe-inline, fail-safe rate limiter & symlink block', async (t) => {
   // ADMIN cannot demote/modify/remove peer ADMIN or self
   assert.equal(
     evaluateMemberRoleChange({
@@ -432,17 +433,41 @@ test('v2.4 Hardening: ADMIN peer/self lock, log redaction, CSP without unsafe-in
     setRateLimitStore(new InMemoryRateLimitStore());
   }
 
-  // Symlink escape blocked in private storage
-  const storageRoot = path.join(tempDataDir, 'storage');
-  fs.mkdirSync(path.join(storageRoot, 'ws_sym'), { recursive: true });
-  const outsideFile = path.join(tempRoot, 'outside-secret.txt');
-  fs.writeFileSync(outsideFile, 'secret', 'utf8');
-  const symlinkPath = path.join(storageRoot, 'ws_sym', 'escape.mp4');
-  fs.symlinkSync(outsideFile, symlinkPath);
-  assert.throws(() => resolveSafeStoragePath('ws_sym/escape.mp4'), /SYMLINK_ESCAPE_BLOCKED/);
+  // Path traversal & null-byte escape blocked in private storage
   assert.throws(() => resolveSafeStoragePath('/etc/passwd'), /PATH_TRAVERSAL_BLOCKED/);
   assert.throws(() => resolveSafeStoragePath('ws_sym/bad\0.mp4'), /PATH_TRAVERSAL_BLOCKED/);
-  fs.unlinkSync(symlinkPath);
+
+  // Symlink escape blocked in private storage (platform-aware setup on Windows)
+  await t.test('blocks symlink escape in private storage', (subT) => {
+    const storageRoot = path.join(tempDataDir, 'storage');
+    fs.mkdirSync(path.join(storageRoot, 'ws_sym'), { recursive: true });
+    const outsideFile = path.join(tempRoot, 'outside-secret.txt');
+    fs.writeFileSync(outsideFile, 'secret', 'utf8');
+    const symlinkPath = path.join(storageRoot, 'ws_sym', 'escape.mp4');
+
+    if (process.platform === 'win32') {
+      try {
+        fs.symlinkSync(outsideFile, symlinkPath);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        assert.equal(code, 'EPERM', `Unexpected Windows symlink error code: ${code}`);
+        subT.skip(
+          'ENVIRONMENT_BLOCKED: Windows symlink creation requires Administrator or Developer Mode (EPERM)'
+        );
+        return;
+      }
+    } else {
+      fs.symlinkSync(outsideFile, symlinkPath);
+    }
+
+    try {
+      assert.throws(() => resolveSafeStoragePath('ws_sym/escape.mp4'), /SYMLINK_ESCAPE_BLOCKED/);
+    } finally {
+      if (fs.existsSync(symlinkPath)) {
+        fs.unlinkSync(symlinkPath);
+      }
+    }
+  });
 });
 
 // ============================================================================
@@ -997,4 +1022,499 @@ test('v2.4 Data Integrity, Backup/Restore, Owner Bootstrap CLI, Guarded Worker &
   assert.equal(igAnalytics.snapshots[0].metrics.likes, 250);
   assert.equal(igAnalytics.snapshots[0].metrics.comments, 14);
   assert.equal(igAnalytics.snapshots[0].metrics.avgViewDurationSec, null);
+});
+
+test('v2.4 Backup/Restore Hardening: retention pruning, --retain alias, tamper/corruption rejection & pre-restore snapshot', async () => {
+  // 1. Invalid retention count rejected fail-closed
+  for (const bad of [0, -1, 1.5, Number.NaN, 'abc', '']) {
+    assert.throws(() => parsePositiveRetentionCount(bad), /INVALID_RETENTION_COUNT/);
+  }
+
+  const testDir = path.join(tempRoot, 'backup-hardening');
+  const srcData = path.join(testDir, 'data');
+  const bkpRoot = path.join(testDir, 'backups');
+  const targetDir = path.join(testDir, 'target');
+  await bootstrapOwnerAccount({
+    email: 'bkp-owner@creator.local',
+    password: 'StrongBackupPassword2026!',
+    dataDir: srcData,
+  });
+  fs.mkdirSync(path.join(srcData, 'storage', 'ws_bkp'), { recursive: true });
+  const mediaRel = 'ws_bkp/clip.mp4';
+  const originalMedia = Buffer.from('original-video-bytes-12345');
+  fs.writeFileSync(path.join(srcData, 'storage', mediaRel), originalMedia);
+
+  await assert.rejects(
+    () => createFullInstanceBackup({ dataDir: srcData, backupRoot: bkpRoot, retentionCount: 0 }),
+    /INVALID_RETENTION_COUNT/
+  );
+
+  // 2. Retention pruning preserves newest N backups and always keeps >= 1
+  const b1 = await createFullInstanceBackup({ dataDir: srcData, backupRoot: bkpRoot, retentionCount: 5 });
+  await new Promise((r) => setTimeout(r, 15));
+  const b2 = await createFullInstanceBackup({ dataDir: srcData, backupRoot: bkpRoot, retentionCount: 5 });
+  await new Promise((r) => setTimeout(r, 15));
+  const b3 = await createFullInstanceBackup({ dataDir: srcData, backupRoot: bkpRoot, retentionCount: 2 });
+  assert.equal(b3.prunedBackups.length, 1);
+  assert.equal(fs.existsSync(b1.backupDir), false);
+  assert.equal(fs.existsSync(b2.backupDir), true);
+  assert.equal(fs.existsSync(b3.backupDir), true);
+
+  await new Promise((r) => setTimeout(r, 15));
+  const b4 = await createFullInstanceBackup({ dataDir: srcData, backupRoot: bkpRoot, retentionCount: 1 });
+  assert.equal(fs.existsSync(b4.backupDir), true);
+  const remaining = fs.readdirSync(bkpRoot).filter((n) => n.startsWith('creator-os-backup-'));
+  assert.equal(remaining.length, 1);
+
+  // 3. --retain CLI alias works and rejects invalid --retain 0
+  const tsxCli = path.resolve('node_modules', 'tsx', 'dist', 'cli.mjs');
+  await new Promise((r) => setTimeout(r, 15));
+  const cliOut = execFileSync(
+    process.execPath,
+    [tsxCli, 'scripts/backup.ts', '--data-dir', srcData, '--backup-dir', bkpRoot, '--retain', '1'],
+    { encoding: 'utf8' }
+  );
+  const cliParsed = JSON.parse(cliOut);
+  assert.equal(cliParsed.status, 'backup_created');
+  assert.ok(cliParsed.mediaCount >= 1);
+
+  assert.throws(
+    () =>
+      execFileSync(
+        process.execPath,
+        [tsxCli, 'scripts/backup.ts', '--data-dir', srcData, '--backup-dir', bkpRoot, '--retain', '0'],
+        { encoding: 'utf8', stdio: 'pipe' }
+      ),
+    /INVALID_RETENTION_COUNT/
+  );
+
+  // 4. Verification error cases on disposable backup copies
+  await assert.rejects(
+    () => verifyFullInstanceBackup(path.join(testDir, 'does-not-exist')),
+    /BACKUP_NOT_FOUND/
+  );
+
+  const missingManifestDir = path.join(testDir, 'bad-missing-manifest');
+  fs.cpSync(cliParsed.backupDir, missingManifestDir, { recursive: true });
+  fs.unlinkSync(path.join(missingManifestDir, 'manifest.json'));
+  await assert.rejects(() => verifyFullInstanceBackup(missingManifestDir), /MANIFEST_MISSING/);
+
+  const invalidManifestDir = path.join(testDir, 'bad-invalid-manifest');
+  fs.cpSync(cliParsed.backupDir, invalidManifestDir, { recursive: true });
+  fs.writeFileSync(path.join(invalidManifestDir, 'manifest.json'), '{"formatVersion":99}', 'utf8');
+  await assert.rejects(() => verifyFullInstanceBackup(invalidManifestDir), /MANIFEST_INVALID/);
+
+  const corruptStoreDir = path.join(testDir, 'bad-corrupt-store');
+  fs.cpSync(cliParsed.backupDir, corruptStoreDir, { recursive: true });
+  fs.writeFileSync(path.join(corruptStoreDir, 'store.json'), '{broken', 'utf8');
+  await assert.rejects(
+    () => verifyFullInstanceBackup(corruptStoreDir),
+    /STORE_SIZE_MISMATCH|STORE_CHECKSUM_MISMATCH|STORE_JSON_INVALID/
+  );
+
+  const missingMediaDir = path.join(testDir, 'bad-missing-media');
+  fs.cpSync(cliParsed.backupDir, missingMediaDir, { recursive: true });
+  fs.unlinkSync(path.join(missingMediaDir, 'storage', mediaRel));
+  await assert.rejects(() => verifyFullInstanceBackup(missingMediaDir), /MEDIA_BACKUP_MISSING/);
+
+  const badMediaChecksumDir = path.join(testDir, 'bad-media-checksum');
+  fs.cpSync(cliParsed.backupDir, badMediaChecksumDir, { recursive: true });
+  // Same byte length, different content -> specifically triggers MEDIA_CHECKSUM_MISMATCH
+  fs.writeFileSync(
+    path.join(badMediaChecksumDir, 'storage', mediaRel),
+    Buffer.from('tampered-video-bytes-12345')
+  );
+  await assert.rejects(() => verifyFullInstanceBackup(badMediaChecksumDir), /MEDIA_CHECKSUM_MISMATCH/);
+
+  // 5. Restore preserves pre-restore snapshot and keeps source backup intact
+  await bootstrapOwnerAccount({
+    email: 'old-target@creator.local',
+    password: 'OldTargetPassword2026!',
+    dataDir: targetDir,
+  });
+  const restoreRes = await restoreFullInstanceBackup({
+    backupDir: cliParsed.backupDir,
+    targetDataDir: targetDir,
+  });
+  assert.equal(restoreRes.restored, true);
+  assert.ok(restoreRes.preRestoreSnapshotDir && fs.existsSync(restoreRes.preRestoreSnapshotDir));
+  assert.equal(fs.existsSync(path.join(restoreRes.preRestoreSnapshotDir, 'store.json')), true);
+  assert.equal(fs.existsSync(cliParsed.backupDir), true);
+  assert.deepEqual(fs.readFileSync(path.join(targetDir, 'storage', mediaRel)), originalMedia);
+});
+
+test('v2.4 Restore Transaction Rollback & Storage-Root Symlink / Retention Hardening', async (t) => {
+  const txRoot = path.join(tempRoot, 'tx-rollback');
+  const bkpSrcDir = path.join(txRoot, 'bkp-src');
+  const bkpOutRoot = path.join(txRoot, 'bkp-out');
+  await bootstrapOwnerAccount({
+    email: 'tx-new@creator.local',
+    password: 'TxNewPassword2026!',
+    dataDir: bkpSrcDir,
+  });
+  fs.mkdirSync(path.join(bkpSrcDir, 'storage', 'ws_new'), { recursive: true });
+  fs.writeFileSync(path.join(bkpSrcDir, 'storage', 'ws_new', 'new-clip.mp4'), Buffer.from('NEW_MEDIA_BYTES'));
+  const backup = await createFullInstanceBackup({ dataDir: bkpSrcDir, backupRoot: bkpOutRoot, retentionCount: 5 });
+  const backupStoreBefore = fs.readFileSync(path.join(backup.backupDir, 'store.json'), 'utf8');
+
+  // Helper to seed an existing live target directory
+  const seedLiveTarget = async (dir: string) => {
+    await bootstrapOwnerAccount({
+      email: 'tx-old@creator.local',
+      password: 'TxOldPassword2026!',
+      dataDir: dir,
+    });
+    fs.mkdirSync(path.join(dir, 'storage', 'ws_old'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'storage', 'ws_old', 'old-clip.mp4'), Buffer.from('OLD_MEDIA_BYTES'));
+    fs.writeFileSync(path.join(dir, '.store.initialized'), 'original-init-marker', 'utf8');
+  };
+
+  // A. Failure AFTER storage_installed (before store.json replacement)
+  const targetA = path.join(txRoot, 'target-after-storage');
+  await seedLiveTarget(targetA);
+  const origStoreA = fs.readFileSync(path.join(targetA, 'store.json'), 'utf8');
+  await assert.rejects(
+    () =>
+      restoreFullInstanceBackup({
+        backupDir: backup.backupDir,
+        targetDataDir: targetA,
+        onCommitStep: (step) => {
+          if (step === 'storage_installed') throw new Error('INJECTED_FAIL_AFTER_STORAGE');
+        },
+      }),
+    /INJECTED_FAIL_AFTER_STORAGE/
+  );
+  assert.equal(fs.readFileSync(path.join(targetA, 'store.json'), 'utf8'), origStoreA);
+  assert.deepEqual(
+    fs.readFileSync(path.join(targetA, 'storage', 'ws_old', 'old-clip.mp4')),
+    Buffer.from('OLD_MEDIA_BYTES')
+  );
+  assert.equal(fs.existsSync(path.join(targetA, 'storage', 'ws_new', 'new-clip.mp4')), false);
+  assert.equal(fs.readFileSync(path.join(targetA, '.store.initialized'), 'utf8'), 'original-init-marker');
+  assert.equal(fs.existsSync(path.join(targetA, '.creator-os.lock')), false);
+  assert.ok(fs.readdirSync(targetA).some((n) => n.startsWith('.pre-restore-')));
+
+  // B. Failure AFTER store_installed (before init marker)
+  const targetB = path.join(txRoot, 'target-after-store');
+  await seedLiveTarget(targetB);
+  const origStoreB = fs.readFileSync(path.join(targetB, 'store.json'), 'utf8');
+  await assert.rejects(
+    () =>
+      restoreFullInstanceBackup({
+        backupDir: backup.backupDir,
+        targetDataDir: targetB,
+        onCommitStep: (step) => {
+          if (step === 'store_installed') throw new Error('INJECTED_FAIL_AFTER_STORE');
+        },
+      }),
+    /INJECTED_FAIL_AFTER_STORE/
+  );
+  assert.equal(fs.readFileSync(path.join(targetB, 'store.json'), 'utf8'), origStoreB);
+  assert.deepEqual(
+    fs.readFileSync(path.join(targetB, 'storage', 'ws_old', 'old-clip.mp4')),
+    Buffer.from('OLD_MEDIA_BYTES')
+  );
+  assert.equal(fs.existsSync(path.join(targetB, 'storage', 'ws_new', 'new-clip.mp4')), false);
+  assert.equal(fs.readFileSync(path.join(targetB, '.store.initialized'), 'utf8'), 'original-init-marker');
+  assert.equal(fs.existsSync(path.join(targetB, '.creator-os.lock')), false);
+  assert.ok(fs.readdirSync(targetB).some((n) => n.startsWith('.pre-restore-')));
+
+  // B2. Failure while writing/after staging the marker (marker_staged) & failure after marker_installed
+  const targetMarkerStaged = path.join(txRoot, 'target-marker-staged');
+  await seedLiveTarget(targetMarkerStaged);
+  const origStoreMS = fs.readFileSync(path.join(targetMarkerStaged, 'store.json'));
+  const origMarkerMS = fs.readFileSync(path.join(targetMarkerStaged, '.store.initialized'));
+  await assert.rejects(
+    () =>
+      restoreFullInstanceBackup({
+        backupDir: backup.backupDir,
+        targetDataDir: targetMarkerStaged,
+        onCommitStep: (step) => {
+          if (step === 'marker_staged') throw new Error('INJECTED_FAIL_MARKER_STAGED');
+        },
+      }),
+    /INJECTED_FAIL_MARKER_STAGED/
+  );
+  assert.deepEqual(fs.readFileSync(path.join(targetMarkerStaged, 'store.json')), origStoreMS);
+  assert.deepEqual(fs.readFileSync(path.join(targetMarkerStaged, '.store.initialized')), origMarkerMS);
+  assert.deepEqual(
+    fs.readFileSync(path.join(targetMarkerStaged, 'storage', 'ws_old', 'old-clip.mp4')),
+    Buffer.from('OLD_MEDIA_BYTES')
+  );
+  assert.equal(fs.existsSync(path.join(targetMarkerStaged, 'storage', 'ws_new', 'new-clip.mp4')), false);
+  assert.equal(fs.readdirSync(targetMarkerStaged).some((n) => n.startsWith('.restore-init-')), false);
+  assert.equal(fs.existsSync(path.join(targetMarkerStaged, '.creator-os.lock')), false);
+  assert.ok(fs.readdirSync(targetMarkerStaged).some((n) => n.startsWith('.pre-restore-')));
+
+  // Directory at .store.initialized -> rejected fail-closed with INVALID_INIT_MARKER BEFORE touching live data
+  const targetMarkerInstallFail = path.join(txRoot, 'target-marker-dir');
+  await seedLiveTarget(targetMarkerInstallFail);
+  const origStoreDirFail = fs.readFileSync(path.join(targetMarkerInstallFail, 'store.json'));
+  fs.unlinkSync(path.join(targetMarkerInstallFail, '.store.initialized'));
+  fs.mkdirSync(path.join(targetMarkerInstallFail, '.store.initialized', 'keep'), { recursive: true });
+  await assert.rejects(
+    () =>
+      restoreFullInstanceBackup({
+        backupDir: backup.backupDir,
+        targetDataDir: targetMarkerInstallFail,
+      }),
+    /INVALID_INIT_MARKER/
+  );
+  assert.deepEqual(fs.readFileSync(path.join(targetMarkerInstallFail, 'store.json')), origStoreDirFail);
+  assert.deepEqual(
+    fs.readFileSync(path.join(targetMarkerInstallFail, 'storage', 'ws_old', 'old-clip.mp4')),
+    Buffer.from('OLD_MEDIA_BYTES')
+  );
+  assert.equal(fs.readdirSync(targetMarkerInstallFail).some((n) => n.startsWith('.pre-restore-')), false);
+  assert.equal(fs.lstatSync(path.join(targetMarkerInstallFail, '.store.initialized')).isDirectory(), true);
+  assert.equal(fs.existsSync(path.join(targetMarkerInstallFail, '.creator-os.lock')), false);
+
+  // Failure AFTER marker_installed (with original marker present -> restored byte-for-byte)
+  const targetAfterMarkerWithOrig = path.join(txRoot, 'target-after-marker-orig');
+  await seedLiveTarget(targetAfterMarkerWithOrig);
+  const origStoreAM = fs.readFileSync(path.join(targetAfterMarkerWithOrig, 'store.json'));
+  const origMarkerAM = fs.readFileSync(path.join(targetAfterMarkerWithOrig, '.store.initialized'));
+  await assert.rejects(
+    () =>
+      restoreFullInstanceBackup({
+        backupDir: backup.backupDir,
+        targetDataDir: targetAfterMarkerWithOrig,
+        onCommitStep: (step) => {
+          if (step === 'marker_installed') throw new Error('INJECTED_FAIL_AFTER_MARKER');
+        },
+      }),
+    /INJECTED_FAIL_AFTER_MARKER/
+  );
+  assert.deepEqual(fs.readFileSync(path.join(targetAfterMarkerWithOrig, 'store.json')), origStoreAM);
+  assert.deepEqual(fs.readFileSync(path.join(targetAfterMarkerWithOrig, '.store.initialized')), origMarkerAM);
+  assert.deepEqual(
+    fs.readFileSync(path.join(targetAfterMarkerWithOrig, 'storage', 'ws_old', 'old-clip.mp4')),
+    Buffer.from('OLD_MEDIA_BYTES')
+  );
+  assert.equal(fs.existsSync(path.join(targetAfterMarkerWithOrig, '.creator-os.lock')), false);
+  assert.ok(fs.readdirSync(targetAfterMarkerWithOrig).some((n) => n.startsWith('.pre-restore-')));
+
+  // Failure AFTER marker_installed (with NO original marker -> marker must be absent after rollback)
+  const targetAfterMarkerNoOrig = path.join(txRoot, 'target-after-marker-no-orig');
+  await seedLiveTarget(targetAfterMarkerNoOrig);
+  fs.unlinkSync(path.join(targetAfterMarkerNoOrig, '.store.initialized'));
+  await assert.rejects(
+    () =>
+      restoreFullInstanceBackup({
+        backupDir: backup.backupDir,
+        targetDataDir: targetAfterMarkerNoOrig,
+        onCommitStep: (step) => {
+          if (step === 'marker_installed') throw new Error('INJECTED_FAIL_AFTER_MARKER_NO_ORIG');
+        },
+      }),
+    /INJECTED_FAIL_AFTER_MARKER_NO_ORIG/
+  );
+  assert.equal(fs.existsSync(path.join(targetAfterMarkerNoOrig, '.store.initialized')), false);
+  assert.equal(fs.existsSync(path.join(targetAfterMarkerNoOrig, '.creator-os.lock')), false);
+
+  // C. Failure on originally EMPTY target returns it to clean empty state
+  const targetEmpty = path.join(txRoot, 'target-empty');
+  await assert.rejects(
+    () =>
+      restoreFullInstanceBackup({
+        backupDir: backup.backupDir,
+        targetDataDir: targetEmpty,
+        onCommitStep: (step) => {
+          if (step === 'store_installed') throw new Error('INJECTED_FAIL_EMPTY_TARGET');
+        },
+      }),
+    /INJECTED_FAIL_EMPTY_TARGET/
+  );
+  assert.equal(fs.existsSync(path.join(targetEmpty, 'store.json')), false);
+  assert.equal(fs.existsSync(path.join(targetEmpty, 'storage')), false);
+  assert.equal(fs.existsSync(path.join(targetEmpty, '.store.initialized')), false);
+  assert.equal(fs.existsSync(path.join(targetEmpty, '.creator-os.lock')), false);
+  assert.equal(fs.readFileSync(path.join(backup.backupDir, 'store.json'), 'utf8'), backupStoreBefore);
+
+  // D. Retention validates candidates with verifyFullInstanceBackup(), ignores corrupt/incomplete candidates,
+  //    preserves them for investigation, and preserves at least 1 known-good backup
+  const retDir = path.join(txRoot, 'retention-corrupt-test');
+  const retValid1 = await createFullInstanceBackup({ dataDir: bkpSrcDir, backupRoot: retDir, retentionCount: 5 });
+  await new Promise((r) => setTimeout(r, 15));
+  const retValid2 = await createFullInstanceBackup({ dataDir: bkpSrcDir, backupRoot: retDir, retentionCount: 5 });
+
+  // Seed 4 invalid candidates (incomplete, valid-manifest+corrupt-store, valid-manifest+corrupt-media, valid-manifest+missing-media)
+  const candIncomplete = path.join(retDir, 'creator-os-backup-9999-incomplete');
+  fs.mkdirSync(candIncomplete, { recursive: true });
+
+  const candCorruptStore = path.join(retDir, 'creator-os-backup-9999-corrupt-store');
+  fs.cpSync(retValid1.backupDir, candCorruptStore, { recursive: true });
+  fs.writeFileSync(path.join(candCorruptStore, 'store.json'), '{corrupted-store', 'utf8');
+
+  const candCorruptMedia = path.join(retDir, 'creator-os-backup-9999-corrupt-media');
+  fs.cpSync(retValid1.backupDir, candCorruptMedia, { recursive: true });
+  fs.writeFileSync(path.join(candCorruptMedia, 'storage', 'ws_new', 'new-clip.mp4'), Buffer.from('TAMPERED_MEDIA!'));
+
+  const candMissingMedia = path.join(retDir, 'creator-os-backup-9999-missing-media');
+  fs.cpSync(retValid1.backupDir, candMissingMedia, { recursive: true });
+  fs.unlinkSync(path.join(candMissingMedia, 'storage', 'ws_new', 'new-clip.mp4'));
+
+  // RetentionCount = 1: prunes retValid1 & retValid2, keeps retValid3, preserves all 4 invalid candidates and reports them
+  await new Promise((r) => setTimeout(r, 15));
+  const retValid3 = await createFullInstanceBackup({ dataDir: bkpSrcDir, backupRoot: retDir, retentionCount: 1 });
+  assert.equal(fs.existsSync(retValid3.backupDir), true);
+  assert.equal(fs.existsSync(retValid1.backupDir), false);
+  assert.equal(fs.existsSync(retValid2.backupDir), false);
+  assert.equal(retValid3.invalidCandidates.length, 4);
+  for (const invalidDir of [candIncomplete, candCorruptStore, candCorruptMedia, candMissingMedia]) {
+    assert.equal(fs.existsSync(invalidDir), true);
+  }
+
+  // RetentionCount = 2: invalid candidates do NOT occupy valid retention slots; both retValid3 and retValid4 are kept
+  await new Promise((r) => setTimeout(r, 15));
+  const retValid4 = await createFullInstanceBackup({ dataDir: bkpSrcDir, backupRoot: retDir, retentionCount: 2 });
+  assert.equal(fs.existsSync(retValid3.backupDir), true);
+  assert.equal(fs.existsSync(retValid4.backupDir), true);
+
+  // Corrupt source store -> backup fails closed and never prunes existing valid backups
+  const corruptSrc = path.join(txRoot, 'corrupt-src');
+  fs.mkdirSync(corruptSrc, { recursive: true });
+  fs.writeFileSync(path.join(corruptSrc, 'store.json'), '{bad', 'utf8');
+  await assert.rejects(
+    () => createFullInstanceBackup({ dataDir: corruptSrc, backupRoot: retDir, retentionCount: 1 }),
+    /BACKUP_SOURCE_CORRUPT/
+  );
+  assert.equal(fs.existsSync(retValid3.backupDir), true);
+  assert.equal(fs.existsSync(retValid4.backupDir), true);
+
+  // E. Reject symlinked DATA_DIR/storage root (platform-aware on Windows)
+  await t.test('rejects symlinked DATA_DIR/storage root during backup', async (subT) => {
+    const symDataDir = path.join(txRoot, 'sym-root-data');
+    const symOutside = path.join(txRoot, 'sym-root-outside');
+    await bootstrapOwnerAccount({
+      email: 'sym-root@creator.local',
+      password: 'SymRootPassword2026!',
+      dataDir: symDataDir,
+    });
+    fs.rmSync(path.join(symDataDir, 'storage'), { recursive: true, force: true });
+    fs.mkdirSync(symOutside, { recursive: true });
+    fs.writeFileSync(path.join(symOutside, 'secret.txt'), 'outside', 'utf8');
+
+    const storageLink = path.join(symDataDir, 'storage');
+    if (process.platform === 'win32') {
+      try {
+        fs.symlinkSync(symOutside, storageLink, 'dir');
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        assert.equal(code, 'EPERM', `Unexpected Windows symlink error code: ${code}`);
+        subT.skip(
+          'ENVIRONMENT_BLOCKED: Windows directory symlink creation requires Administrator or Developer Mode (EPERM)'
+        );
+        return;
+      }
+    } else {
+      fs.symlinkSync(symOutside, storageLink, 'dir');
+    }
+
+    await assert.rejects(
+      () => createFullInstanceBackup({ dataDir: symDataDir, backupRoot: path.join(txRoot, 'sym-bkp') }),
+      /SYMLINK_IN_STORAGE_BLOCKED|STORAGE_BOUNDARY_VIOLATION/
+    );
+  });
+
+  // F. RESTORE_ROLLBACK_INCOMPLETE: commit fails AND rollback fails -> explicit error with cause, snapshot intact, lock released
+  const targetRollbackFail = path.join(txRoot, 'target-rollback-incomplete');
+  await seedLiveTarget(targetRollbackFail);
+  let capturedErr: unknown = null;
+  try {
+    await restoreFullInstanceBackup({
+      backupDir: backup.backupDir,
+      targetDataDir: targetRollbackFail,
+      onCommitStep: (step) => {
+        if (step === 'store_installed') {
+          const snapDirName = fs.readdirSync(targetRollbackFail).find((n) => n.startsWith('.pre-restore-'));
+          if (snapDirName) {
+            fs.unlinkSync(path.join(targetRollbackFail, snapDirName, 'store.json'));
+          }
+          throw new Error('INJECTED_COMMIT_FAILURE');
+        }
+      },
+    });
+  } catch (err) {
+    capturedErr = err;
+  }
+  assert.ok(capturedErr instanceof Error);
+  assert.match(capturedErr.message, /RESTORE_ROLLBACK_INCOMPLETE/);
+  assert.match(capturedErr.message, /store:/);
+  assert.equal((capturedErr.cause as Error)?.message, 'INJECTED_COMMIT_FAILURE');
+  assert.ok(fs.readdirSync(targetRollbackFail).some((n) => n.startsWith('.pre-restore-')));
+  assert.equal(fs.existsSync(path.join(targetRollbackFail, '.creator-os.lock')), false);
+
+  // G. Non-regular initialization marker edge cases (regular, missing, symlink, dangling symlink)
+  const targetRegularMarker = path.join(txRoot, 'target-regular-marker');
+  await seedLiveTarget(targetRegularMarker);
+  const resRegular = await restoreFullInstanceBackup({
+    backupDir: backup.backupDir,
+    targetDataDir: targetRegularMarker,
+  });
+  assert.equal(resRegular.restored, true);
+  assert.equal(fs.lstatSync(path.join(targetRegularMarker, '.store.initialized')).isFile(), true);
+
+  const targetMissingMarker = path.join(txRoot, 'target-missing-marker');
+  await seedLiveTarget(targetMissingMarker);
+  fs.unlinkSync(path.join(targetMissingMarker, '.store.initialized'));
+  const resMissing = await restoreFullInstanceBackup({
+    backupDir: backup.backupDir,
+    targetDataDir: targetMissingMarker,
+  });
+  assert.equal(resMissing.restored, true);
+  assert.equal(fs.lstatSync(path.join(targetMissingMarker, '.store.initialized')).isFile(), true);
+
+  await t.test('rejects symlink and dangling symlink at .store.initialized before touching live data', async (subT) => {
+    const markerOutside = path.join(txRoot, 'marker-outside.txt');
+    fs.writeFileSync(markerOutside, 'outside-marker', 'utf8');
+
+    const targetSymMarker = path.join(txRoot, 'target-sym-marker');
+    await seedLiveTarget(targetSymMarker);
+    const origStoreSym = fs.readFileSync(path.join(targetSymMarker, 'store.json'));
+    fs.unlinkSync(path.join(targetSymMarker, '.store.initialized'));
+
+    if (process.platform === 'win32') {
+      try {
+        fs.symlinkSync(markerOutside, path.join(targetSymMarker, '.store.initialized'));
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        assert.equal(code, 'EPERM', `Unexpected Windows symlink error code: ${code}`);
+        subT.skip(
+          'ENVIRONMENT_BLOCKED: Windows symlink creation requires Administrator or Developer Mode (EPERM)'
+        );
+        return;
+      }
+    } else {
+      fs.symlinkSync(markerOutside, path.join(targetSymMarker, '.store.initialized'));
+    }
+
+    await assert.rejects(
+      () => restoreFullInstanceBackup({ backupDir: backup.backupDir, targetDataDir: targetSymMarker }),
+      /INVALID_INIT_MARKER/
+    );
+    assert.deepEqual(fs.readFileSync(path.join(targetSymMarker, 'store.json')), origStoreSym);
+    assert.equal(fs.lstatSync(path.join(targetSymMarker, '.store.initialized')).isSymbolicLink(), true);
+    assert.equal(fs.readdirSync(targetSymMarker).some((n) => n.startsWith('.pre-restore-')), false);
+    assert.equal(fs.existsSync(path.join(targetSymMarker, '.creator-os.lock')), false);
+
+    // Dangling symlink
+    const targetDanglingMarker = path.join(txRoot, 'target-dangling-marker');
+    await seedLiveTarget(targetDanglingMarker);
+    const origStoreDang = fs.readFileSync(path.join(targetDanglingMarker, 'store.json'));
+    fs.unlinkSync(path.join(targetDanglingMarker, '.store.initialized'));
+    fs.symlinkSync(
+      path.join(txRoot, 'does-not-exist-target.txt'),
+      path.join(targetDanglingMarker, '.store.initialized')
+    );
+
+    await assert.rejects(
+      () => restoreFullInstanceBackup({ backupDir: backup.backupDir, targetDataDir: targetDanglingMarker }),
+      /INVALID_INIT_MARKER/
+    );
+    assert.deepEqual(fs.readFileSync(path.join(targetDanglingMarker, 'store.json')), origStoreDang);
+    assert.equal(fs.lstatSync(path.join(targetDanglingMarker, '.store.initialized')).isSymbolicLink(), true);
+    assert.equal(fs.readdirSync(targetDanglingMarker).some((n) => n.startsWith('.pre-restore-')), false);
+    assert.equal(fs.existsSync(path.join(targetDanglingMarker, '.creator-os.lock')), false);
+  });
 });

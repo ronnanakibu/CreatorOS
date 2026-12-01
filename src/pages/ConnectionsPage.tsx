@@ -16,7 +16,7 @@ import type {
 } from '../../shared/domain';
 import { AppShell } from '../components/AppShell';
 import { useAuth } from '../context/AuthContext';
-import { apiRequest, ApiError } from '../lib/api';
+import { apiRequest, ApiError, getApiOrigin } from '../lib/api';
 
 interface IntegrationsPayload {
   platforms: PlatformIntegrationSnapshot[];
@@ -51,10 +51,11 @@ export function ConnectionsPage() {
 
   const oauthPopupRef = useRef<Window | null>(null);
 
-  // Listen for OAuth popup completion strictly from exact app origin + opened popup window (SEC-09)
+  // Listen for OAuth popup completion strictly from exact API origin + opened popup window (SEC-09)
   useEffect(() => {
+    const expectedOrigin = getApiOrigin();
     const onMessage = (event: MessageEvent) => {
-      if (event.origin !== window.location.origin) return;
+      if (event.origin !== expectedOrigin) return;
       if (oauthPopupRef.current && event.source !== oauthPopupRef.current) return;
       if (event.data?.type === 'OAUTH_AUTH_SUCCESS') {
         oauthPopupRef.current = null;
@@ -213,11 +214,28 @@ export function ConnectionsPage() {
                       </div>
                       <p className="text-xs text-[#A0AAB7]">
                         {platform.accountHandle
-                          ? `Connected account: ${platform.accountHandle} (${platform.accountType || 'CHANNEL'})`
-                          : platform.serverCredentialsConfigured
-                            ? 'Server OAuth app configured. Ready for owner OAuth authorization.'
-                            : 'Needs developer configuration on the server. Manual Upload remains fully usable.'}
+                          ? `Connected account: ${platform.accountHandle} (${
+                              platform.accountType === 'UNKNOWN'
+                                ? 'Unknown / Verification Required'
+                                : platform.accountType === 'PERSONAL'
+                                  ? 'Personal (Unsupported)'
+                                  : platform.accountType === 'PROFESSIONAL'
+                                    ? 'Professional Account (type not returned by Meta)'
+                                    : platform.accountType === 'PROFESSIONAL_CREATOR'
+                                      ? 'Professional Creator'
+                                      : platform.accountType === 'PROFESSIONAL_BUSINESS'
+                                        ? 'Professional Business'
+                                        : platform.accountType || 'CHANNEL'
+                            })`
+                          : platform.accountType === 'UNKNOWN' && platform.connectionStatus === 'CAPABILITY_UNAVAILABLE'
+                            ? 'Account verification status: Unknown / Verification Required. Reconnect via Facebook Login and select a linked Professional account.'
+                            : platform.serverCredentialsConfigured
+                              ? 'Server OAuth app configured. Ready for owner OAuth authorization.'
+                              : 'Needs developer configuration on the server. Manual Upload remains fully usable.'}
                         {platform.graphApiVersion ? ` · Meta Graph ${platform.graphApiVersion}` : ''}
+                        {platform.platform === 'instagram'
+                          ? ` · App Review: ${platform.appAudited ? 'externally configured / verified' : 'unverified / external'}`
+                          : ''}
                         {platform.platform === 'tiktok'
                           ? ` · Direct Post: ${platform.directPostEnabled ? 'ready' : 'locked'} · Inbox Upload: ${platform.inboxUploadEnabled ? 'ready' : 'locked'}`
                           : ''}

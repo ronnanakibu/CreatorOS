@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
-import { FolderOpen, Save, Send } from 'lucide-react';
+import { Link, useParams, useSearchParams } from 'react-router-dom';
+import { ExternalLink, FolderOpen, Save, Send } from 'lucide-react';
 import type {
   ActivityEvent,
   Asset,
@@ -16,7 +16,6 @@ import type {
   StoryboardScene,
 } from '../../shared/domain';
 import { AppShell } from '../components/AppShell';
-import { DualModeSwitch } from '../components/ModeToggle';
 import { PlatformMetadataTab } from '../components/project/PlatformMetadataTab';
 import { ResearchVaultTab } from '../components/project/ResearchVaultTab';
 import { ScriptStudioTab } from '../components/project/ScriptStudioTab';
@@ -38,7 +37,14 @@ interface ProjectBundle {
   activityEvents: ActivityEvent[];
 }
 
-type ProjectTab = 'overview' | 'research' | 'script' | 'storyboard' | 'metadata' | 'activity';
+type ProjectTab = 'ledger' | 'overview' | 'research' | 'script' | 'storyboard' | 'metadata' | 'activity';
+
+function formatClock(sec: number): string {
+  const safe = Math.max(0, Math.round(sec));
+  const m = Math.floor(safe / 60);
+  const s = safe % 60;
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
 
 const LIFECYCLE_OPTIONS: ProjectLifecycleStatus[] = [
   'IDEA',
@@ -54,10 +60,27 @@ const LIFECYCLE_OPTIONS: ProjectLifecycleStatus[] = [
 
 export function ProjectDetailPage() {
   const { projectId } = useParams<{ projectId: string }>();
+  const [searchParams] = useSearchParams();
   const { activeWorkspace } = useAuth();
 
+  const tabParam = searchParams.get('tab') as ProjectTab | null;
+  const initialTab: ProjectTab =
+    tabParam && ['ledger', 'overview', 'research', 'script', 'storyboard', 'metadata', 'activity'].includes(tabParam)
+      ? tabParam
+      : 'ledger';
+
   const [bundle, setBundle] = useState<ProjectBundle | null>(null);
-  const [activeTab, setActiveTab] = useState<ProjectTab>('overview');
+  const [activeTab, setActiveTab] = useState<ProjectTab>(initialTab);
+  const [togglingClaimId, setTogglingClaimId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (
+      tabParam &&
+      ['ledger', 'overview', 'research', 'script', 'storyboard', 'metadata', 'activity'].includes(tabParam)
+    ) {
+      setActiveTab(tabParam);
+    }
+  }, [tabParam]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -163,59 +186,75 @@ export function ProjectDetailPage() {
 
   const latestBeats = bundle.scriptVersions[0]?.beats || [];
 
+  const handleToggleClaimVerified = async (claim: ResearchClaim) => {
+    if (!activeWorkspace || !bundle) return;
+    if (claim.sourceIds.length === 0 && claim.verificationStatus !== 'VERIFIED') {
+      setError('Tambahkan tautan sumber di tab Riset & Fact Ledger sebelum mencentang klaim.');
+      return;
+    }
+    setTogglingClaimId(claim.id);
+    setError(null);
+    try {
+      await apiRequest(
+        `/workspaces/${activeWorkspace.id}/projects/${bundle.project.id}/claims/${claim.id}`,
+        {
+          method: 'PATCH',
+          body: {
+            verificationStatus: claim.verificationStatus === 'VERIFIED' ? 'UNVERIFIED' : 'VERIFIED',
+          },
+        }
+      );
+      await loadBundle();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Gagal memperbarui status klaim.');
+    } finally {
+      setTogglingClaimId(null);
+    }
+  };
+
   return (
     <AppShell
       breadcrumbs={[
-        { label: 'Content Studio', to: '/content' },
+        { label: 'Konten', to: '/content' },
         { label: bundle.project.title },
       ]}
-      primaryAction={
-        <Link
-          to={`/publishing?projectId=${bundle.project.id}`}
-          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-[#8B7CFF] text-[#0D1015] hover:bg-[#9D90FF] whitespace-nowrap"
-        >
-          <Send className="w-3.5 h-3.5" />
-          <span>Prepare Handoff</span>
-        </Link>
-      }
     >
       <div className="space-y-6">
-        {/* Project Header */}
-        <div className="flex flex-col xl:flex-row xl:items-end justify-between gap-4">
+        {/* Project Header (Mockup Screen 4) */}
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div className="min-w-0">
-            <p className="text-xs text-[#A0AAB7]">
-              {bundle.project.category} · {bundle.project.status.replace(/_/g, ' ')} · Version{' '}
-              <span className="font-mono tabular-nums">v{bundle.project.version}</span>
-            </p>
-            <h1 className="mt-1 font-display text-2xl font-semibold text-[#F3F5F7]">
+            <h1 className="font-display text-3xl lg:text-[34px] font-bold text-[#111A24] tracking-tight">
               {bundle.project.title}
             </h1>
+            <p className="mt-1 text-xs text-slate-600">
+              {bundle.project.category} · {bundle.project.status.replace(/_/g, ' ')} ·{' '}
+              <span className="font-mono">v{bundle.project.version}</span>
+            </p>
           </div>
 
-          <DualModeSwitch
-            label="Project Content Assistance"
-            manualLabel="Manual"
-            futureLabel="AI API / Gateway"
-            futureDisabledReason="AI Gateway mode is not configured. Manual authoring is active."
-            activeValue="MANUAL"
-            futureAvailable={false}
-          />
+          <Link
+            to={`/publishing?projectId=${bundle.project.id}`}
+            className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl bg-[#2454D8] hover:bg-[#1D46B8] text-white text-sm font-bold whitespace-nowrap self-start sm:self-center shadow-xs"
+          >
+            <span>Lanjut ke Publish</span>
+          </Link>
         </div>
 
         {/* Project Workspace Sub-Navigation */}
         <div
           role="tablist"
-          aria-label="Project sections"
-          className="flex items-center gap-1 overflow-x-auto pb-1 border-b border-[#2A3340]"
+          aria-label="Bagian proyek"
+          className="flex items-center gap-1 overflow-x-auto pb-1 border-b border-slate-300"
         >
           {(
             [
-              ['overview', 'Overview & Notes'],
-              ['research', `Research Vault (${bundle.sources.length}/${bundle.claims.length})`],
-              ['script', `Script Studio (v${bundle.scriptVersions[0]?.versionNumber || 1})`],
+              ['ledger', 'Naskah & Fact Ledger'],
+              ['research', `Riset & Klaim (${bundle.sources.length}/${bundle.claims.length})`],
+              ['script', `Editor Naskah (v${bundle.scriptVersions[0]?.versionNumber || 1})`],
               ['storyboard', `Storyboard (${bundle.storyboardScenes.length})`],
-              ['metadata', 'Platform Metadata (3)'],
-              ['activity', `Assets & Activity (${bundle.assets.length})`],
+              ['metadata', 'Metadata Platform (3)'],
+              ['overview', 'Detail Proyek'],
+              ['activity', `Aset & Aktivitas (${bundle.assets.length})`],
             ] as Array<[ProjectTab, string]>
           ).map(([key, label]) => (
             <button
@@ -224,10 +263,10 @@ export function ProjectDetailPage() {
               role="tab"
               aria-selected={activeTab === key}
               onClick={() => setActiveTab(key)}
-              className={`px-3.5 py-2 text-xs font-medium rounded-t-lg whitespace-nowrap transition-colors border-b-2 ${
+              className={`px-3.5 py-2 text-xs font-semibold rounded-t-lg whitespace-nowrap transition-colors border-b-2 ${
                 activeTab === key
-                  ? 'border-[#8B7CFF] text-[#F3F5F7] bg-[#151A22]'
-                  : 'border-transparent text-[#A0AAB7] hover:text-[#F3F5F7]'
+                  ? 'border-[#2454D8] text-[#111A24] bg-white'
+                  : 'border-transparent text-slate-600 hover:text-[#111A24]'
               }`}
             >
               {label}
@@ -236,8 +275,158 @@ export function ProjectDetailPage() {
         </div>
 
         {error && (
-          <div role="alert" className="p-3.5 rounded-lg bg-[#2A161A] border border-[#F87171]/40 text-sm text-[#FCA5A5]">
+          <div role="alert" className="p-3.5 rounded-xl bg-[#FEF2F2] border border-[#FECACA] text-sm text-[#B91C1C]">
             {error}
+          </div>
+        )}
+
+        {/* Default Editorial Naskah + Fact Ledger View (Mockup Screen 4) */}
+        {activeTab === 'ledger' && (
+          <div className="grid grid-cols-1 lg:grid-cols-[1.6fr_1fr] gap-8 items-start">
+            {/* Left: Naskah per adegan */}
+            <section className="space-y-3">
+              <div className="flex items-center justify-between border-b-2 border-[#111A24] pb-2">
+                <h2 className="font-display text-base font-bold text-[#111A24]">Naskah per adegan</h2>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('script')}
+                  className="text-xs font-semibold text-[#2454D8] hover:underline"
+                >
+                  Edit naskah →
+                </button>
+              </div>
+
+              {latestBeats.length === 0 ? (
+                <p className="text-sm text-slate-600 py-4">Belum ada adegan di naskah ini.</p>
+              ) : (
+                <div className="divide-y divide-slate-300 border-b border-slate-300">
+                  {(() => {
+                    let cursor = 0;
+                    return latestBeats.map((beat) => {
+                      const start = cursor;
+                      const dur = Math.max(1, beat.estimatedDurationSec || 5);
+                      cursor += dur;
+                      const labelMap: Record<string, string> = {
+                        HOOK: 'Hook',
+                        CURIOSITY_GAP: 'Konflik',
+                        SETUP: 'Setup',
+                        ESCALATION: 'Eskalasi',
+                        EXPLANATION: 'Penjelasan',
+                        REVELATION: 'Reveal',
+                        PAYOFF: 'Payoff',
+                        ENDING_CTA: 'Penutup',
+                      };
+                      return (
+                        <div
+                          key={beat.id}
+                          className="py-3.5 grid grid-cols-1 sm:grid-cols-[130px_1fr_0.8fr] gap-3 items-start text-sm"
+                        >
+                          <div>
+                            <p className="font-bold text-[#111A24]">
+                              {labelMap[beat.type] || beat.type}
+                            </p>
+                            <p className="text-xs font-mono text-slate-500 mt-0.5">
+                              {formatClock(start)} sampai {formatClock(cursor)}
+                            </p>
+                          </div>
+                          <p className="text-[#111A24] leading-relaxed">
+                            {beat.narration || <span className="text-slate-400 italic">Narasi belum diisi</span>}
+                          </p>
+                          <p className="text-xs text-slate-600 leading-relaxed">
+                            {beat.visualCue || '—'}
+                          </p>
+                        </div>
+                      );
+                    });
+                  })()}
+                </div>
+              )}
+            </section>
+
+            {/* Right: Fact Ledger Card */}
+            <aside className="bg-white rounded-xl border border-slate-200 p-5 space-y-4 shadow-xs">
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <h2 className="font-display text-base font-bold text-[#111A24]">Fact Ledger</h2>
+                  <p className="text-xs text-slate-600 mt-0.5">
+                    Centang setelah sumbernya kamu baca sendiri.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('research')}
+                  className="text-xs font-semibold text-[#2454D8] hover:underline shrink-0"
+                >
+                  + Tambah
+                </button>
+              </div>
+
+              {bundle.claims.length === 0 ? (
+                <div className="py-4 text-xs text-slate-600 space-y-2">
+                  <p>Belum ada klaim fakta yang dicatat untuk video ini.</p>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('research')}
+                    className="font-semibold text-[#2454D8] hover:underline"
+                  >
+                    Catat sumber & klaim →
+                  </button>
+                </div>
+              ) : (
+                <div className="divide-y divide-slate-200 border-t border-slate-200">
+                  {bundle.claims.map((claim) => {
+                    const isVerified = claim.verificationStatus === 'VERIFIED';
+                    const linkedSources = bundle.sources.filter((s) => claim.sourceIds.includes(s.id));
+                    const hasSource = linkedSources.length > 0;
+
+                    return (
+                      <div key={claim.id} className="py-3.5 flex items-start gap-3">
+                        <input
+                          type="checkbox"
+                          aria-label={`Verifikasi klaim: ${claim.statement}`}
+                          checked={isVerified}
+                          disabled={togglingClaimId === claim.id || (!hasSource && !isVerified)}
+                          onChange={() => void handleToggleClaimVerified(claim)}
+                          className="mt-0.5 w-4 h-4 rounded accent-[#15803D] shrink-0 disabled:opacity-40"
+                        />
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <p className="text-sm font-medium text-[#111A24] leading-snug">
+                            {claim.statement}
+                          </p>
+                          <div className="text-xs text-slate-500 space-y-0.5">
+                            {hasSource ? (
+                              linkedSources.map((src) => (
+                                <p key={src.id} className="truncate">
+                                  Sumber:{' '}
+                                  {src.url ? (
+                                    <a
+                                      href={src.url}
+                                      target="_blank"
+                                      rel="noreferrer"
+                                      className="text-[#2454D8] hover:underline inline-flex items-center gap-1"
+                                    >
+                                      <span>{src.title || src.publisher || src.url}</span>
+                                      <ExternalLink className="w-3 h-3 shrink-0" />
+                                    </a>
+                                  ) : (
+                                    <span>{src.title}</span>
+                                  )}
+                                  {!isVerified && ' · belum dibaca'}
+                                </p>
+                              ))
+                            ) : (
+                              <p className="text-[#B91C1C]">
+                                Belum ada tautan sumber — tambahkan sumber dulu sebelum centang.
+                              </p>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </aside>
           </div>
         )}
 

@@ -2,10 +2,15 @@ services:
   creator-os:
     build:
       context: .
-      dockerfile: Dockerfile
+      dockerfile: Dockerfile.api
     image: creator-os:2.4-personal
     container_name: creator-os
     restart: unless-stopped
+    stop_grace_period: 30s
+    mem_limit: 640m
+    mem_reservation: 256m
+    memswap_limit: 1280m
+    cpus: "0.60"
     env_file:
       - .env.production
     environment:
@@ -19,13 +24,14 @@ services:
       DEMO_ACCESS_ENABLED: "false"
       AI_PROVIDER_ENABLED: "false"
       AI_GLOBAL_KILL_SWITCH: "true"
-    # Bind strictly to localhost so an HTTPS reverse proxy (Caddy/Nginx/Cloudflare Tunnel/Tailscale) terminates TLS
+    # Bind strictly to localhost so Caddy terminates HTTPS on creator-api.ronnproject.my.id
     ports:
-      - "127.0.0.1:3000:8080"
+      - "127.0.0.1:8080:8080"
     volumes:
-      - creator_os_data:/app/.data
+      - ${CREATOR_OS_DATA_DIR:-/srv/creator-os/data}:/app/.data
     security_opt:
       - no-new-privileges:true
+    # Readiness probe (/ready, alias /readyz): verifies persistence, local storage, and worker loop are ready
     healthcheck:
       test:
         [
@@ -38,7 +44,3 @@ services:
       timeout: 5s
       retries: 3
       start_period: 15s
-
-volumes:
-  creator_os_data:
-    name: creator_os_data

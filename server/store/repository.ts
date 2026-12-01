@@ -45,6 +45,16 @@ import {
 } from '../services/domainLogic';
 import { recoverInterruptedJobs } from '../services/jobQueue';
 import { ensureStorageDir, getDataDir, resolveSafeStoragePath } from '../services/storage';
+import {
+  buildSqliteSyncSnapshot,
+  getSqliteDbPath,
+  getSqliteInitializedMarkerPath,
+  loadStateFromSqlite,
+  runSqliteMigrations,
+  syncStateToSqlite,
+  type SqliteSyncSnapshot,
+} from '../persistence/sqliteStore';
+import { openSqliteConnection, type SqliteDatabase } from '../persistence/sqliteDriver';
 import { createPlayableDemoMp4Fixture } from './demoMp4Fixture';
 import {
   CURRENT_SCHEMA_VERSION,
@@ -841,6 +851,45 @@ function createInitialState(): DatabaseState {
 }
 
 let cachedState: DatabaseState | null = null;
+let cachedDriver: string | null = null;
+let cachedDataDir: string | null = null;
+let activeSqliteDb: SqliteDatabase | null = null;
+let activeSqlitePath: string | null = null;
+let cachedSqliteSnapshot: SqliteSyncSnapshot | null = null;
+
+export function getPersistenceDriver(env: NodeJS.ProcessEnv = process.env): 'json' | 'sqlite' {
+  const raw = (env.PERSISTENCE_DRIVER || 'json').trim().toLowerCase();
+  if (raw === 'json' || raw === 'sqlite') return raw;
+  throw new Error(
+    `UNSUPPORTED_PERSISTENCE_DRIVER: PERSISTENCE_DRIVER="${raw}" is not supported (expected "json" or "sqlite").`
+  );
+}
+
+export function closePersistenceConnections(): void {
+  if (activeSqliteDb) {
+    try {
+      activeSqliteDb.close();
+    } catch {
+      // ignore close errors during shutdown/test reset
+    }
+    activeSqliteDb = null;
+    activeSqlitePath = null;
+    cachedSqliteSnapshot = null;
+  }
+}
+
+export function getActiveSqliteDatabase(): SqliteDatabase {
+  const dbPath = getSqliteDbPath();
+  if (activeSqliteDb && activeSqliteDb.isOpen && activeSqlitePath === dbPath) {
+    return activeSqliteDb;
+  }
+  closePersistenceConnections();
+  const db = openSqliteConnection(dbPath);
+  runSqliteMigrations(db);
+  activeSqliteDb = db;
+  activeSqlitePath = dbPath;
+  return db;
+}
 
 export function getDemoCommentsFixture(): CommentRecord[] {
   return [
@@ -954,30 +1003,10 @@ export function getDemoAnalyticsFixture(): DemoAnalyticsPayload {
   };
 }
 
-function hydrateStateFromDisk(storeFile: string): DatabaseState {
-  const raw = fs.readFileSync(storeFile, 'utf8');
-  const parsed = JSON.parse(raw) as unknown;
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new Error('Store JSON root must be a plain object.');
-  }
-  const obj = parsed as Record<string, unknown>;
-  const requiredArrayKeys = [
-    'users',
-    'workspaces',
-    'members',
-    'projects',
-    'assets',
-    'sessions',
-    'publishJobs',
-  ];
-  for (const key of requiredArrayKeys) {
-    if (obj[key] !== undefined && !Array.isArray(obj[key])) {
-      throw new Error(`Store JSON collection "${key}" is corrupted (expected array).`);
-    }
-  }
-
-  const { state: migrated, report } = migrateStateToLatest(obj, { storePath: storeFile });
-
+function finalizeHydratedState(
+  migrated: DatabaseState,
+  options: { forcePersist?: boolean } = {}
+): DatabaseState {
   // Recover any in-flight background jobs left running with expired/missing leases before a restart
   const recovery = recoverInterruptedJobs(migrated.backgroundJobs);
   migrated.backgroundJobs = recovery.jobs;
@@ -1016,6 +1045,38 @@ function hydrateStateFromDisk(storeFile: string): DatabaseState {
   }
 
   cachedState = migrated;
+  cachedDriver = getPersistenceDriver();
+  cachedDataDir = path.resolve(getDataDir());
+  if (options.forcePersist || recovery.recoveredCount > 0 || mutated) {
+    saveState(cachedState);
+  }
+  return cachedState;
+}
+
+function hydrateStateFromDisk(storeFile: string): DatabaseState {
+  const raw = fs.readFileSync(storeFile, 'utf8');
+  const parsed = JSON.parse(raw) as unknown;
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Store JSON root must be a plain object.');
+  }
+  const obj = parsed as Record<string, unknown>;
+  const requiredArrayKeys = [
+    'users',
+    'workspaces',
+    'members',
+    'projects',
+    'assets',
+    'sessions',
+    'publishJobs',
+  ];
+  for (const key of requiredArrayKeys) {
+    if (obj[key] !== undefined && !Array.isArray(obj[key])) {
+      throw new Error(`Store JSON collection "${key}" is corrupted (expected array).`);
+    }
+  }
+
+  const { state: migrated, report } = migrateStateToLatest(obj, { storePath: storeFile });
+
   // Ensure initialization marker is recorded once a valid store is loaded
   const markerPath = getInitializedMarkerPath(path.dirname(storeFile));
   if (!fs.existsSync(markerPath)) {
@@ -1025,10 +1086,7 @@ function hydrateStateFromDisk(storeFile: string): DatabaseState {
       // ignore non-fatal marker write error on read-only probes
     }
   }
-  if (report || recovery.recoveredCount > 0 || mutated) {
-    saveState(cachedState);
-  }
-  return cachedState;
+  return finalizeHydratedState(migrated, { forcePersist: Boolean(report) });
 }
 
 function hasPreviousInitializationEvidence(storeFile: string): boolean {
@@ -1050,12 +1108,76 @@ function hasPreviousInitializationEvidence(storeFile: string): boolean {
   return false;
 }
 
+function loadStateSqlite(): DatabaseState {
+  const dataDir = path.resolve(getDataDir());
+  const dbPath = getSqliteDbPath(dataDir);
+  const sqliteMarker = getSqliteInitializedMarkerPath(dataDir);
+
+  if (!fs.existsSync(dbPath)) {
+    if (fs.existsSync(sqliteMarker)) {
+      logStructured('error', 'sqlite_store_missing_after_initialization', { dbPath });
+      throw new StoreMissingError(
+        `SQLite database "${dbPath}" is missing even though this DATA_DIR was previously initialized. Refusing to silently create a blank database.`,
+        dbPath
+      );
+    }
+
+    const legacyStorePath = path.join(dataDir, 'store.json');
+    if (fs.existsSync(legacyStorePath) || hasPreviousInitializationEvidence(legacyStorePath)) {
+      logStructured('error', 'sqlite_migration_required_before_boot', {
+        dbPath,
+        legacyStorePath,
+      });
+      throw new StoreMissingError(
+        `SQLite database "${dbPath}" does not exist yet while existing JSON store data is present in "${dataDir}". Run "npm run migrate:sqlite" first so store.json is migrated safely without data loss.`,
+        dbPath
+      );
+    }
+
+    const db = getActiveSqliteDatabase();
+    const initial = createInitialState();
+    initial.schemaVersion = CURRENT_SCHEMA_VERSION;
+    cachedSqliteSnapshot = syncStateToSqlite(db, initial, null);
+    cachedState = initial;
+    cachedDriver = 'sqlite';
+    cachedDataDir = dataDir;
+    fs.writeFileSync(sqliteMarker, new Date().toISOString(), { encoding: 'utf8', mode: 0o600 });
+    return cachedState;
+  }
+
+  const db = getActiveSqliteDatabase();
+  const loaded = loadStateFromSqlite(db);
+  cachedSqliteSnapshot = buildSqliteSyncSnapshot(loaded);
+  if (!fs.existsSync(sqliteMarker)) {
+    try {
+      fs.writeFileSync(sqliteMarker, new Date().toISOString(), { encoding: 'utf8', mode: 0o600 });
+    } catch {
+      // ignore non-fatal marker write error
+    }
+  }
+  return finalizeHydratedState(loaded);
+}
+
 /**
  * Loads application state with fail-closed corruption AND missing-store protection (DATA-02 / v2.4).
- * NEVER overwrites a corrupt or unexpectedly missing store.json with fresh seed data.
+ * Supports both JSON (`store.json`) and SQLite (`creator-os.db`) persistence drivers.
+ * NEVER overwrites a corrupt or unexpectedly missing store with fresh seed data.
  */
 export function loadState(): DatabaseState {
-  if (cachedState) return cachedState;
+  const driver = getPersistenceDriver();
+  const currentDataDir = path.resolve(getDataDir());
+  if (cachedState && cachedDriver === driver && cachedDataDir === currentDataDir) {
+    return cachedState;
+  }
+  if (cachedDriver !== driver || cachedDataDir !== currentDataDir) {
+    cachedState = null;
+    closePersistenceConnections();
+  }
+
+  if (driver === 'sqlite') {
+    return loadStateSqlite();
+  }
+
   const storeFile = getStorePath();
   if (fs.existsSync(storeFile)) {
     try {
@@ -1115,6 +1237,8 @@ export function loadState(): DatabaseState {
   const initial = createInitialState();
   initial.schemaVersion = CURRENT_SCHEMA_VERSION;
   cachedState = initial;
+  cachedDriver = 'json';
+  cachedDataDir = currentDataDir;
   saveState(cachedState);
   return cachedState;
 }
@@ -1231,6 +1355,21 @@ export function toPublicSocialConnection(conn: SocialConnectionRecord): PublicSo
  * Cleans up temp file on error so a failed write leaves the previous valid store.json intact.
  */
 export function saveState(state: DatabaseState): void {
+  const driver = getPersistenceDriver();
+  const currentDataDir = path.resolve(getDataDir());
+  if (driver === 'sqlite') {
+    const db = getActiveSqliteDatabase();
+    cachedSqliteSnapshot = syncStateToSqlite(db, state, cachedSqliteSnapshot);
+    cachedState = state;
+    cachedDriver = 'sqlite';
+    cachedDataDir = currentDataDir;
+    const markerPath = getSqliteInitializedMarkerPath(currentDataDir);
+    if (!fs.existsSync(markerPath)) {
+      fs.writeFileSync(markerPath, new Date().toISOString(), { encoding: 'utf8', mode: 0o600 });
+    }
+    return;
+  }
+
   const storeFile = getStorePath();
   const tmpFile = `${storeFile}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
   const serialized = JSON.stringify(state, null, 2);
@@ -1243,6 +1382,8 @@ export function saveState(state: DatabaseState): void {
     fd = null;
     fs.renameSync(tmpFile, storeFile);
     cachedState = state;
+    cachedDriver = 'json';
+    cachedDataDir = currentDataDir;
     const markerPath = getInitializedMarkerPath(path.dirname(storeFile));
     if (!fs.existsSync(markerPath)) {
       fs.writeFileSync(markerPath, new Date().toISOString(), { encoding: 'utf8', mode: 0o600 });
@@ -1268,6 +1409,9 @@ export function saveState(state: DatabaseState): void {
 
 export function resetStateCacheForTests(): void {
   cachedState = null;
+  cachedDriver = null;
+  cachedDataDir = null;
+  closePersistenceConnections();
   inFlightStorageReservations.clear();
 }
 

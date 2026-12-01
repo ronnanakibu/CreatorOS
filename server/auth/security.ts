@@ -144,6 +144,12 @@ export function validateProductionConfig(
     errors.push(`META_GRAPH_API_VERSION="${metaVersion}" is invalid. Expected format like "v22.0".`);
   }
 
+  // Validate META_FACEBOOK_PAGE_ID whenever configured (numeric Page ID only, never a token)
+  const metaPageId = env.META_FACEBOOK_PAGE_ID?.trim();
+  if (metaPageId && !/^\d+$/.test(metaPageId)) {
+    errors.push('META_FACEBOOK_PAGE_ID must be a numeric Facebook Page ID.');
+  }
+
   // Validate SESSION_COOKIE_SAMESITE whenever configured
   const sameSite = env.SESSION_COOKIE_SAMESITE?.trim().toLowerCase();
   if (sameSite && !['lax', 'strict', 'none'].includes(sameSite)) {
@@ -167,11 +173,11 @@ export function validateProductionConfig(
     }
   }
 
-  // Validate active drivers — v2.4 personal single-instance release strictly enforces json + local + local worker
+  // Validate active drivers — v2.4+ personal single-instance release supports json or sqlite + local storage + local worker
   const persistenceDriver = (env.PERSISTENCE_DRIVER || 'json').trim().toLowerCase();
-  if (persistenceDriver !== 'json') {
+  if (persistenceDriver !== 'json' && persistenceDriver !== 'sqlite') {
     errors.push(
-      `PERSISTENCE_DRIVER="${persistenceDriver}" is not supported in this single-instance personal release. Set PERSISTENCE_DRIVER=json on a durable mounted DATA_DIR volume.`
+      `PERSISTENCE_DRIVER="${persistenceDriver}" is not supported in this single-instance personal release. Set PERSISTENCE_DRIVER=json or PERSISTENCE_DRIVER=sqlite on a durable mounted DATA_DIR volume.`
     );
   }
 
@@ -227,20 +233,31 @@ export function validateProductionConfig(
     errors.push('DATA_DIR must be explicitly set to a durable mounted directory in production.');
   }
 
-  const appUrl = env.APP_URL?.trim();
-  if (!appUrl) {
-    errors.push('APP_URL must be explicitly set to a valid HTTPS origin in production.');
-  } else {
+  const allowHttp = env.ALLOW_HTTP_APP_URL_IN_PROD === 'true';
+  const validateOriginVar = (varName: string, required: boolean) => {
+    const raw = env[varName]?.trim();
+    if (!raw) {
+      if (required) {
+        errors.push(`${varName} must be explicitly set to a valid HTTPS origin in production.`);
+      }
+      return;
+    }
     try {
-      const parsed = new URL(appUrl);
-      const allowHttp = env.ALLOW_HTTP_APP_URL_IN_PROD === 'true';
+      const parsed = new URL(raw);
       if (parsed.protocol !== 'https:' && !allowHttp) {
-        errors.push(`APP_URL (${appUrl}) must use https:// in production.`);
+        errors.push(`${varName} (${raw}) must use https:// in production.`);
+      }
+      if (parsed.pathname !== '/' || parsed.search || parsed.hash) {
+        errors.push(`${varName} (${raw}) must be a pure origin without a path, query string, or fragment.`);
       }
     } catch {
-      errors.push(`APP_URL (${appUrl}) is not a valid URL.`);
+      errors.push(`${varName} (${raw}) is not a valid URL.`);
     }
-  }
+  };
+
+  validateOriginVar('APP_URL', true);
+  validateOriginVar('API_URL', false);
+  validateOriginVar('OAUTH_CALLBACK_BASE_URL', false);
 
   if (isRegistrationEnabled(env)) {
     warnings.push('REGISTRATION_MODE=open is active in production; set REGISTRATION_MODE=disabled after owner setup.');
@@ -545,6 +562,11 @@ export function isHostHeaderTrustedInProduction(req: Request): boolean {
     for (const origin of getAllowedOrigins()) {
       expectedHosts.add(new URL(origin).host.toLowerCase());
     }
+    for (const apiOriginVar of [process.env.API_URL?.trim(), process.env.OAUTH_CALLBACK_BASE_URL?.trim()]) {
+      if (apiOriginVar) {
+        expectedHosts.add(new URL(apiOriginVar).host.toLowerCase());
+      }
+    }
   } catch {
     return false;
   }
@@ -625,13 +647,23 @@ export function verifyCsrfForCookieMutation(
   }
 
   // 1. Defense-in-depth Sec-Fetch-Site check
+  // Permit same-site ONLY when browser Origin is present and in the exact frontend allowlist.
   const fetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
-  if (fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none') {
-    return { ok: false, reason: `Cross-site fetch rejected (Sec-Fetch-Site: ${fetchSite}).` };
+  const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+  if (fetchSite) {
+    if (fetchSite === 'same-site') {
+      if (!origin || !isOriginExplicitlyAllowed(origin, req)) {
+        return {
+          ok: false,
+          reason: 'Untrusted same-site request rejected (Origin not in exact allowlist).',
+        };
+      }
+    } else if (fetchSite !== 'same-origin' && fetchSite !== 'none') {
+      return { ok: false, reason: `Cross-site fetch rejected (Sec-Fetch-Site: ${fetchSite}).` };
+    }
   }
 
   // 2. If Origin is provided by the browser, it MUST match exact allowlist; otherwise validate Referer if present
-  const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
   if (origin) {
     if (!isOriginExplicitlyAllowed(origin, req)) {
       return { ok: false, reason: 'Request origin is not in the allowed origin allowlist.' };
@@ -674,10 +706,19 @@ export function verifyOriginForPreAuthMutation(req: Request): { ok: boolean; rea
     return { ok: false, reason: 'Untrusted Host or X-Forwarded-Host header.' };
   }
   const fetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
-  if (fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none') {
-    return { ok: false, reason: `Cross-site auth request rejected (Sec-Fetch-Site: ${fetchSite}).` };
-  }
   const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+  if (fetchSite) {
+    if (fetchSite === 'same-site') {
+      if (!origin || !isOriginExplicitlyAllowed(origin, req)) {
+        return {
+          ok: false,
+          reason: 'Untrusted same-site auth request rejected (Origin not in exact allowlist).',
+        };
+      }
+    } else if (fetchSite !== 'same-origin' && fetchSite !== 'none') {
+      return { ok: false, reason: `Cross-site auth request rejected (Sec-Fetch-Site: ${fetchSite}).` };
+    }
+  }
   if (origin) {
     if (!isOriginExplicitlyAllowed(origin, req)) {
       return { ok: false, reason: 'Origin is not permitted for authentication requests.' };

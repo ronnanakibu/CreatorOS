@@ -51,7 +51,9 @@ import { checkQuotaLimit, defaultWorkspaceQuotas } from '../auth/rbac';
 import { assertAIProviderEnabled, getAIProviderStatus } from '../services/aiBoundary';
 import {
   applyManualMetadataEdit,
+  buildDeterministicMetadataFromScript,
   buildHandoffDocuments,
+  checkProjectFactLedgerReadiness,
   computeScriptBeatsDuration,
   createDefaultScriptBeats,
   detectNearDuplicateIdeas,
@@ -176,7 +178,7 @@ export async function getReadinessReport(): Promise<{
   ready: boolean;
   version: string;
   persistence: {
-    driver: 'json' | 'postgres';
+    driver: 'json' | 'sqlite' | 'postgres';
     ready: boolean;
     schemaVersion: number | null;
     workspacesCount: number;
@@ -202,16 +204,19 @@ export async function getReadinessReport(): Promise<{
   timestamp: string;
 }> {
   const rawDriver = (process.env.PERSISTENCE_DRIVER || 'json').trim().toLowerCase();
-  const driver = rawDriver === 'json' ? ('json' as const) : (rawDriver as 'postgres' | 'json');
+  const driver =
+    rawDriver === 'json' || rawDriver === 'sqlite'
+      ? (rawDriver as 'json' | 'sqlite')
+      : (rawDriver as 'postgres' | 'json' | 'sqlite');
 
   let persistenceReady = false;
   let schemaVersion: number | null = null;
   let workspacesCount = 0;
   let persistenceDetail = '';
 
-  if (driver !== 'json') {
+  if (driver !== 'json' && driver !== 'sqlite') {
     persistenceReady = false;
-    persistenceDetail = `PERSISTENCE_DRIVER="${driver}" is unsupported in personal single-instance mode (use PERSISTENCE_DRIVER=json).`;
+    persistenceDetail = `PERSISTENCE_DRIVER="${driver}" is unsupported in personal single-instance mode (use PERSISTENCE_DRIVER=json or PERSISTENCE_DRIVER=sqlite).`;
   } else {
     try {
       const dataDir = getDataDir();
@@ -224,12 +229,21 @@ export async function getReadinessReport(): Promise<{
       safeUnlink(probeDst);
 
       const st = loadState();
-      const storePath = getStorePath();
-      fs.accessSync(storePath, fs.constants.R_OK | fs.constants.W_OK);
-      persistenceReady = true;
-      schemaVersion = st.schemaVersion;
-      workspacesCount = st.workspaces.length;
-      persistenceDetail = `Local JSON store readable/writable with atomic rename verified in ${dataDir}.`;
+      if (driver === 'sqlite') {
+        const dbPath = path.join(path.resolve(dataDir), 'creator-os.db');
+        fs.accessSync(dbPath, fs.constants.R_OK | fs.constants.W_OK);
+        persistenceReady = true;
+        schemaVersion = st.schemaVersion;
+        workspacesCount = st.workspaces.length;
+        persistenceDetail = `SQLite store readable/writable in ${dataDir}.`;
+      } else {
+        const storePath = getStorePath();
+        fs.accessSync(storePath, fs.constants.R_OK | fs.constants.W_OK);
+        persistenceReady = true;
+        schemaVersion = st.schemaVersion;
+        workspacesCount = st.workspaces.length;
+        persistenceDetail = `Local JSON store readable/writable with atomic rename verified in ${dataDir}.`;
+      }
     } catch (err) {
       persistenceReady = false;
       persistenceDetail = err instanceof Error ? err.message : 'Local store unavailable.';
@@ -1548,15 +1562,19 @@ export function createApiRouter(options: { httpTransport?: HttpTransport } = {})
     const projects = state.projects
       .filter((p) => p.workspaceId === wsId)
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
-      .map((p) => ({
-        ...p,
-        sourcesCount: state.researchSources.filter((s) => s.projectId === p.id && s.workspaceId === wsId).length,
-        claimsCount: state.researchClaims.filter((c) => c.projectId === p.id && c.workspaceId === wsId).length,
-        scriptVersionsCount: state.scriptVersions.filter((s) => s.projectId === p.id && s.workspaceId === wsId).length,
-        scenesCount: state.storyboardScenes.filter((s) => s.projectId === p.id && s.workspaceId === wsId).length,
-        assetsCount: state.assets.filter((a) => a.projectId === p.id && a.workspaceId === wsId && !a.deletedAt).length,
-        publishJobsCount: state.publishJobs.filter((j) => j.projectId === p.id && j.workspaceId === wsId).length,
-      }));
+      .map((p) => {
+        const claims = state.researchClaims.filter((c) => c.projectId === p.id && c.workspaceId === wsId);
+        return {
+          ...p,
+          sourcesCount: state.researchSources.filter((s) => s.projectId === p.id && s.workspaceId === wsId).length,
+          claimsCount: claims.length,
+          claimsVerifiedCount: claims.filter((c) => c.verificationStatus === 'VERIFIED').length,
+          scriptVersionsCount: state.scriptVersions.filter((s) => s.projectId === p.id && s.workspaceId === wsId).length,
+          scenesCount: state.storyboardScenes.filter((s) => s.projectId === p.id && s.workspaceId === wsId).length,
+          assetsCount: state.assets.filter((a) => a.projectId === p.id && a.workspaceId === wsId && !a.deletedAt).length,
+          publishJobsCount: state.publishJobs.filter((j) => j.projectId === p.id && j.workspaceId === wsId).length,
+        };
+      });
     return res.json({ projects });
   });
 
@@ -2068,6 +2086,46 @@ export function createApiRouter(options: { httpTransport?: HttpTransport } = {})
     return res.json({ scenes: result.scenes, totalDurationSec: result.totalDurationSec });
   });
 
+  // Deterministic script-to-metadata draft generator ("Buat dari naskah")
+  wsRouter.post('/projects/:projectId/variants/draft-from-script', (req: AuthenticatedRequest, res) => {
+    const state = loadState();
+    const wsId = req.workspace!.id;
+    const project = state.projects.find((p) => p.id === req.params.projectId && p.workspaceId === wsId);
+    if (!project) return sendError(res, 404, 'PROJECT_NOT_FOUND', 'Content project not found.');
+
+    const variants = ensureProjectVariants(state, wsId, project.id, req.authUser!.id);
+    const latestScript =
+      state.scriptVersions
+        .filter((s) => s.projectId === project.id && s.workspaceId === wsId)
+        .sort((a, b) => b.versionNumber - a.versionNumber)[0] || null;
+
+    const drafts: Record<PlatformKey, ReturnType<typeof buildDeterministicMetadataFromScript>> = {
+      youtube: buildDeterministicMetadataFromScript({
+        project,
+        scriptVersion: latestScript,
+        platform: 'youtube',
+        workspaceDefaults: req.workspace!.defaults,
+        existing: variants.find((v) => v.platform === 'youtube')?.manual,
+      }),
+      instagram: buildDeterministicMetadataFromScript({
+        project,
+        scriptVersion: latestScript,
+        platform: 'instagram',
+        workspaceDefaults: req.workspace!.defaults,
+        existing: variants.find((v) => v.platform === 'instagram')?.manual,
+      }),
+      tiktok: buildDeterministicMetadataFromScript({
+        project,
+        scriptVersion: latestScript,
+        platform: 'tiktok',
+        workspaceDefaults: req.workspace!.defaults,
+        existing: variants.find((v) => v.platform === 'tiktok')?.manual,
+      }),
+    };
+
+    return res.json({ drafts });
+  });
+
   // Platform Metadata Variants (Independent Dual Mode per Destination)
   wsRouter.patch('/projects/:projectId/variants/:platform', (req: AuthenticatedRequest, res) => {
     const platformParsed = platformKeySchema.safeParse(req.params.platform);
@@ -2351,8 +2409,11 @@ export function createApiRouter(options: { httpTransport?: HttpTransport } = {})
     if (!asset) return sendError(res, 404, 'ASSET_NOT_FOUND', 'Asset not found.');
     const disposition = req.query.download === '1' ? 'attachment' : 'inline';
     const token = createAssetAccessToken(asset.id, wsId, req.authUser!.id, disposition, 300);
+    const rawApiBase = process.env.API_URL?.trim();
+    const apiBase =
+      rawApiBase && /^https?:\/\//i.test(rawApiBase) ? rawApiBase.replace(/\/+$/, '') : '';
     return res.json({
-      url: `/api/v1/assets/stream?token=${encodeURIComponent(token)}`,
+      url: `${apiBase}/api/v1/assets/stream?token=${encodeURIComponent(token)}`,
       expiresInSeconds: 300,
     });
   });
@@ -2413,9 +2474,14 @@ export function createApiRouter(options: { httpTransport?: HttpTransport } = {})
           : state.platformVariants.find(
               (v) => v.projectId === job.projectId && v.platform === job.platform && v.workspaceId === wsId
             ) || null;
+        const projectClaims = state.researchClaims.filter(
+          (c) => c.projectId === job.projectId && c.workspaceId === wsId
+        );
         return {
           ...job,
           projectTitle: project?.title || 'Untitled Project',
+          claimsTotal: projectClaims.length,
+          claimsVerified: projectClaims.filter((c) => c.verificationStatus === 'VERIFIED').length,
           asset,
           variant,
           validation: variant ? validatePlatformMetadata(job.platform, variant.manual) : [],
@@ -2568,6 +2634,18 @@ export function createApiRouter(options: { httpTransport?: HttpTransport } = {})
           400,
           'CONFIRMATION_REQUIRED',
           'Use the Manual Publication Confirmation form with user-provided URL and publish date/time to mark MANUALLY_PUBLISHED.'
+        );
+      }
+      const projectClaims = state.researchClaims.filter(
+        (c) => c.projectId === job.projectId && c.workspaceId === wsId
+      );
+      const factCheck = checkProjectFactLedgerReadiness(projectClaims);
+      if (!factCheck.ok && parsed.data.status !== 'CANCELLED' && parsed.data.status !== 'DRAFT') {
+        return sendError(
+          res,
+          400,
+          factCheck.code || 'UNVERIFIED_CLAIMS_BLOCKED',
+          factCheck.message || 'Unverified claims block publishing.'
         );
       }
       const readiness = validateManualPublishReadiness(job, parsed.data.status, asset, variant);

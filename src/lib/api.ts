@@ -17,6 +17,51 @@ export class ApiError extends Error {
 let memoryAccessToken: string | null = null;
 let memoryCsrfToken: string | null = null;
 
+function readViteApiBaseUrl(): string {
+  try {
+    const env = (import.meta as { env?: Record<string, string | undefined> }).env;
+    return env?.VITE_API_BASE_URL || '';
+  } catch {
+    return '';
+  }
+}
+
+export function getApiBaseUrl(baseOverride?: string): string {
+  const raw = (baseOverride !== undefined ? baseOverride : readViteApiBaseUrl()).trim();
+  if (!raw) return '';
+  return raw.replace(/\/+$/, '');
+}
+
+export function getApiOrigin(baseOverride?: string): string {
+  const base = getApiBaseUrl(baseOverride);
+  if (base) {
+    return new URL(base).origin;
+  }
+  return typeof window !== 'undefined' ? window.location.origin : '';
+}
+
+export function buildApiUrl(path: string, baseOverride?: string): string {
+  if (/^https?:\/\//i.test(path)) {
+    return path;
+  }
+  const base = getApiBaseUrl(baseOverride);
+  const normalizedPath = path.startsWith('/') ? path : `/${path}`;
+  const apiPath =
+    normalizedPath === '/api/v1' || normalizedPath.startsWith('/api/v1/')
+      ? normalizedPath
+      : `/api/v1${normalizedPath}`;
+  return base ? `${base}${apiPath}` : apiPath;
+}
+
+export function resolveApiUrl(urlOrPath: string, baseOverride?: string): string {
+  if (/^https?:\/\//i.test(urlOrPath)) {
+    return urlOrPath;
+  }
+  const base = getApiBaseUrl(baseOverride);
+  const normalized = urlOrPath.startsWith('/') ? urlOrPath : `/${urlOrPath}`;
+  return base ? `${base}${normalized}` : normalized;
+}
+
 export function setAccessToken(token: string | null): void {
   memoryAccessToken = token;
 }
@@ -47,6 +92,26 @@ export function getCsrfToken(): string | null {
   return null;
 }
 
+export async function ensureCsrfToken(): Promise<string | null> {
+  const existing = getCsrfToken();
+  if (existing) return existing;
+  try {
+    const res = await fetch(buildApiUrl('/auth/session'), {
+      method: 'GET',
+      credentials: 'include',
+    });
+    if (!res.ok) return null;
+    const data = (await res.json().catch(() => null)) as { csrfToken?: string | null } | null;
+    if (data?.csrfToken) {
+      setCsrfToken(data.csrfToken);
+      return data.csrfToken;
+    }
+  } catch {
+    // ignore network errors while probing session CSRF
+  }
+  return null;
+}
+
 export async function apiRequest<T>(
   path: string,
   options: {
@@ -57,31 +122,58 @@ export async function apiRequest<T>(
   } = {}
 ): Promise<T> {
   const method = (options.method || 'GET').toUpperCase();
-  const token = options.token !== undefined ? options.token : memoryAccessToken;
-  const headers: Record<string, string> = {
-    ...options.headers,
-  };
-  if (token) {
-    headers.Authorization = `Bearer ${token}`;
+  const isMutation = method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS';
+  const isPreAuthEndpoint =
+    path === '/auth/login' || path === '/auth/register' || path === '/auth/demo';
+
+  if (isMutation && !isPreAuthEndpoint && !getCsrfToken()) {
+    await ensureCsrfToken();
   }
-  if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
-    const csrfToken = getCsrfToken();
-    if (csrfToken) {
-      headers['X-CSRF-Token'] = csrfToken;
+
+  const performFetch = async () => {
+    const token = options.token !== undefined ? options.token : memoryAccessToken;
+    const headers: Record<string, string> = {
+      ...options.headers,
+    };
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+    if (isMutation) {
+      const csrfToken = getCsrfToken();
+      if (csrfToken) {
+        headers['X-CSRF-Token'] = csrfToken;
+      }
+    }
+    if (options.body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+    }
+
+    return fetch(buildApiUrl(path), {
+      method,
+      credentials: 'include',
+      headers,
+      body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+    });
+  };
+
+  let res = await performFetch();
+  let data = await res.json().catch(() => null);
+
+  // Recover automatically once if server rotated/reissued CSRF cookie
+  if (
+    res.status === 403 &&
+    isMutation &&
+    !isPreAuthEndpoint &&
+    data?.error?.code === 'CSRF_VERIFICATION_FAILED'
+  ) {
+    setCsrfToken(null);
+    const refreshed = await ensureCsrfToken();
+    if (refreshed) {
+      res = await performFetch();
+      data = await res.json().catch(() => null);
     }
   }
-  if (options.body !== undefined) {
-    headers['Content-Type'] = 'application/json';
-  }
 
-  const res = await fetch(`/api/v1${path}`, {
-    method,
-    credentials: 'include',
-    headers,
-    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
-  });
-
-  const data = await res.json().catch(() => null);
   if (!res.ok) {
     const errObj = data?.error;
     throw new ApiError(
@@ -94,61 +186,88 @@ export async function apiRequest<T>(
   return data as T;
 }
 
-export function uploadAssetWithProgress<T>(
+export async function uploadAssetWithProgress<T>(
   workspaceId: string,
   formData: FormData,
   onProgress: (percent: number) => void,
   signal?: AbortSignal
 ): Promise<T> {
-  return new Promise((resolve, reject) => {
-    const xhr = new XMLHttpRequest();
-    xhr.open('POST', `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/assets/upload`);
-    xhr.withCredentials = true;
-    const csrfToken = getCsrfToken();
-    if (csrfToken) {
-      xhr.setRequestHeader('X-CSRF-Token', csrfToken);
-    }
-    if (memoryAccessToken) {
-      xhr.setRequestHeader('Authorization', `Bearer ${memoryAccessToken}`);
-    }
-    if (signal) {
-      signal.addEventListener('abort', () => {
-        xhr.abort();
-      });
-    }
-    xhr.upload.onprogress = (event) => {
-      if (event.lengthComputable && event.total > 0) {
-        onProgress(Math.min(100, Math.round((event.loaded / event.total) * 100)));
+  if (!getCsrfToken()) {
+    await ensureCsrfToken();
+  }
+
+  const sendOnce = () =>
+    new Promise<T>((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', buildApiUrl(`/workspaces/${encodeURIComponent(workspaceId)}/assets/upload`));
+      xhr.withCredentials = true;
+      const csrfToken = getCsrfToken();
+      if (csrfToken) {
+        xhr.setRequestHeader('X-CSRF-Token', csrfToken);
       }
-    };
-    xhr.onload = () => {
-      let parsed: any = null;
-      try {
-        parsed = JSON.parse(xhr.responseText);
-      } catch {
-        parsed = null;
+      if (memoryAccessToken) {
+        xhr.setRequestHeader('Authorization', `Bearer ${memoryAccessToken}`);
       }
-      if (xhr.status >= 200 && xhr.status < 300) {
-        onProgress(100);
-        resolve(parsed as T);
-      } else {
-        reject(
-          new ApiError(
-            xhr.status,
-            parsed?.error?.code || 'UPLOAD_FAILED',
-            parsed?.error?.message || `Upload failed (${xhr.status})`
-          )
-        );
+      if (signal) {
+        signal.addEventListener('abort', () => {
+          xhr.abort();
+        });
       }
-    };
-    xhr.onabort = () => {
-      reject(new ApiError(0, 'UPLOAD_CANCELLED', 'Upload cancelled by user.'));
-    };
-    xhr.onerror = () => {
-      reject(new ApiError(0, 'NETWORK_ERROR', 'Network error while uploading file.'));
-    };
-    xhr.send(formData);
-  });
+      xhr.upload.onprogress = (event) => {
+        if (event.lengthComputable && event.total > 0) {
+          onProgress(Math.min(100, Math.round((event.loaded / event.total) * 100)));
+        }
+      };
+      xhr.onload = () => {
+        let parsed: { error?: { code?: string; message?: string } } | null = null;
+        try {
+          parsed = JSON.parse(xhr.responseText) as { error?: { code?: string; message?: string } };
+        } catch {
+          parsed = null;
+        }
+        if (xhr.status >= 200 && xhr.status < 300) {
+          onProgress(100);
+          resolve(parsed as T);
+        } else {
+          const fallbackMsg =
+            xhr.status === 413
+              ? 'Ukuran video melewati batas upload server/proxy (maks 100-250 MB).'
+              : `Upload gagal (${xhr.status}).`;
+          reject(
+            new ApiError(
+              xhr.status,
+              parsed?.error?.code || 'UPLOAD_FAILED',
+              parsed?.error?.message || fallbackMsg
+            )
+          );
+        }
+      };
+      xhr.onabort = () => {
+        reject(new ApiError(0, 'UPLOAD_CANCELLED', 'Upload dibatalkan.'));
+      };
+      xhr.onerror = () => {
+        reject(new ApiError(0, 'NETWORK_ERROR', 'Koneksi terputus saat mengunggah video.'));
+      };
+      xhr.send(formData);
+    });
+
+  try {
+    return await sendOnce();
+  } catch (err) {
+    if (
+      err instanceof ApiError &&
+      err.status === 403 &&
+      err.code === 'CSRF_VERIFICATION_FAILED' &&
+      !signal?.aborted
+    ) {
+      setCsrfToken(null);
+      const refreshed = await ensureCsrfToken();
+      if (refreshed) {
+        return sendOnce();
+      }
+    }
+    throw err;
+  }
 }
 
 export async function downloadAuthenticatedBlob(
@@ -159,7 +278,7 @@ export async function downloadAuthenticatedBlob(
   if (memoryAccessToken) {
     headers.Authorization = `Bearer ${memoryAccessToken}`;
   }
-  const res = await fetch(`/api/v1${path}`, {
+  const res = await fetch(buildApiUrl(path), {
     credentials: 'include',
     headers,
   });

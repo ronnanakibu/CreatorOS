@@ -149,6 +149,9 @@ export async function restoreFullInstanceBackup(options: {
   targetDataDir: string;
   verifyOnly?: boolean;
   skipProcessLock?: boolean;
+  onCommitStep?: (
+    step: 'storage_installed' | 'store_installed' | 'marker_staged' | 'marker_installed'
+  ) => void;
 }): Promise<RestoreFullBackupResult> {
   const verified = await verifyFullInstanceBackup(options.backupDir);
   const targetDataDir = path.resolve(options.targetDataDir);
@@ -176,10 +179,51 @@ export async function restoreFullInstanceBackup(options: {
   const stageId = `${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
   const stagedStorePath = path.join(targetDataDir, `.restore-store-${stageId}.tmp`);
   const stagedStorageDir = path.join(targetDataDir, `.restore-storage-${stageId}.tmp`);
+  const stagedInitMarkerPath = path.join(targetDataDir, `.restore-init-${stageId}.tmp`);
+
+  const liveStorePath = path.join(targetDataDir, 'store.json');
+  const liveStorageDir = path.join(targetDataDir, 'storage');
+  const initMarkerPath = getInitializedMarkerPath(targetDataDir);
+
+  let hadOriginalStore = false;
+  let hadOriginalStorage = false;
+  let hadOriginalInitMarker = false;
+  let originalInitMarkerBytes: Buffer | null = null;
+
   let preRestoreSnapshotDir: string | null = null;
+  let storageMovedToSnapshot = false;
+  let storageInstalled = false;
+  let storeInstalled = false;
+  let initMarkerWritten = false;
 
   try {
-    // 1. Copy verified store.json & media binaries into staging inside targetDataDir (same filesystem for atomic rename)
+    let initMarkerLstat: fs.Stats | null = null;
+    try {
+      initMarkerLstat = fs.lstatSync(initMarkerPath);
+    } catch (statErr) {
+      if ((statErr as NodeJS.ErrnoException).code !== 'ENOENT') {
+        throw statErr;
+      }
+    }
+
+    if (initMarkerLstat) {
+      if (initMarkerLstat.isSymbolicLink()) {
+        throw new Error(
+          `INVALID_INIT_MARKER: Refusing restore because .store.initialized is a symbolic link (${initMarkerPath}).`
+        );
+      }
+      if (!initMarkerLstat.isFile()) {
+        throw new Error(
+          `INVALID_INIT_MARKER: Refusing restore because .store.initialized is not a regular file (${initMarkerPath}).`
+        );
+      }
+    }
+
+    hadOriginalStore = fs.existsSync(liveStorePath);
+    hadOriginalStorage = fs.existsSync(liveStorageDir);
+    hadOriginalInitMarker = Boolean(initMarkerLstat);
+    originalInitMarkerBytes = hadOriginalInitMarker ? fs.readFileSync(initMarkerPath) : null;
+    // 1. Stage verified store.json & media binaries inside targetDataDir (same filesystem for atomic rename)
     fs.copyFileSync(path.join(verified.backupDir, 'store.json'), stagedStorePath);
     try {
       fs.chmodSync(stagedStorePath, 0o600);
@@ -203,30 +247,46 @@ export async function restoreFullInstanceBackup(options: {
       }
     }
 
-    // 2. Preserve existing live store/storage in a pre-restore safety folder before swapping
-    const liveStorePath = path.join(targetDataDir, 'store.json');
-    const liveStorageDir = path.join(targetDataDir, 'storage');
-    if (fs.existsSync(liveStorePath) || fs.existsSync(liveStorageDir)) {
+    // 2. Snapshot existing live store, storage, and init marker before any live path is replaced
+    if (hadOriginalStore || hadOriginalStorage || hadOriginalInitMarker) {
       const snapStamp = new Date().toISOString().replace(/[:.]/g, '-');
       preRestoreSnapshotDir = path.join(targetDataDir, `.pre-restore-${snapStamp}`);
       fs.mkdirSync(preRestoreSnapshotDir, { recursive: true, mode: 0o700 });
-      if (fs.existsSync(liveStorePath)) {
+      if (hadOriginalStore) {
         fs.copyFileSync(liveStorePath, path.join(preRestoreSnapshotDir, 'store.json'));
       }
-      if (fs.existsSync(liveStorageDir)) {
+      if (hadOriginalInitMarker && originalInitMarkerBytes !== null) {
+        fs.writeFileSync(path.join(preRestoreSnapshotDir, '.store.initialized'), originalInitMarkerBytes, {
+          mode: 0o600,
+        });
+      }
+      if (hadOriginalStorage) {
         fs.renameSync(liveStorageDir, path.join(preRestoreSnapshotDir, 'storage'));
+        storageMovedToSnapshot = true;
       }
     }
 
-    // 3. Atomic commit of staged storage + store.json
+    // 3. Journaled commit: install storage, install store.json, stage+fsync+rename initialization marker
     fs.renameSync(stagedStorageDir, liveStorageDir);
-    fs.renameSync(stagedStorePath, liveStorePath);
+    storageInstalled = true;
+    options.onCommitStep?.('storage_installed');
 
-    // Record initialization marker
-    fs.writeFileSync(getInitializedMarkerPath(targetDataDir), new Date().toISOString(), {
-      encoding: 'utf8',
-      mode: 0o600,
-    });
+    fs.renameSync(stagedStorePath, liveStorePath);
+    storeInstalled = true;
+    options.onCommitStep?.('store_installed');
+
+    const markerFd = fs.openSync(stagedInitMarkerPath, 'wx', 0o600);
+    try {
+      fs.writeSync(markerFd, new Date().toISOString(), 0, 'utf8');
+      fs.fsyncSync(markerFd);
+    } finally {
+      fs.closeSync(markerFd);
+    }
+    options.onCommitStep?.('marker_staged');
+
+    fs.renameSync(stagedInitMarkerPath, initMarkerPath);
+    initMarkerWritten = true;
+    options.onCommitStep?.('marker_installed');
 
     return {
       restored: true,
@@ -238,26 +298,91 @@ export async function restoreFullInstanceBackup(options: {
       storeChecksumSha256: verified.manifest.storeChecksumSha256,
     };
   } catch (err) {
-    // Roll back live storage if it was moved into preRestoreSnapshotDir before error
-    if (preRestoreSnapshotDir) {
+    // Journaled rollback: restore exact pre-restore state while preserving .pre-restore-* snapshot
+    // Track every rollback failure explicitly; never silently swallow rollback errors.
+    const rollbackFailures: string[] = [];
+
+    if (initMarkerWritten) {
+      try {
+        if (hadOriginalInitMarker && originalInitMarkerBytes !== null) {
+          fs.writeFileSync(initMarkerPath, originalInitMarkerBytes, { mode: 0o600 });
+        } else if (!hadOriginalInitMarker && fs.existsSync(initMarkerPath)) {
+          fs.unlinkSync(initMarkerPath);
+        }
+      } catch (rbErr) {
+        rollbackFailures.push(`marker: ${rbErr instanceof Error ? rbErr.message : String(rbErr)}`);
+      }
+    }
+
+    if (storeInstalled) {
+      try {
+        if (hadOriginalStore && preRestoreSnapshotDir) {
+          const snapStore = path.join(preRestoreSnapshotDir, 'store.json');
+          if (!fs.existsSync(snapStore)) {
+            throw new Error(`Missing pre-restore store snapshot at ${snapStore}`);
+          }
+          fs.copyFileSync(snapStore, liveStorePath);
+        } else if (!hadOriginalStore && fs.existsSync(liveStorePath)) {
+          fs.unlinkSync(liveStorePath);
+        }
+      } catch (rbErr) {
+        rollbackFailures.push(`store: ${rbErr instanceof Error ? rbErr.message : String(rbErr)}`);
+      }
+    }
+
+    if (storageInstalled) {
+      try {
+        if (fs.existsSync(liveStorageDir)) {
+          fs.rmSync(liveStorageDir, { recursive: true, force: true });
+        }
+      } catch (rbErr) {
+        rollbackFailures.push(`storage_remove: ${rbErr instanceof Error ? rbErr.message : String(rbErr)}`);
+      }
+    }
+
+    if (storageMovedToSnapshot && preRestoreSnapshotDir) {
       const movedStorage = path.join(preRestoreSnapshotDir, 'storage');
-      const liveStorageDir = path.join(targetDataDir, 'storage');
       if (fs.existsSync(movedStorage) && !fs.existsSync(liveStorageDir)) {
         try {
-          fs.renameSync(movedStorage, liveStorageDir);
-        } catch {
-          // best-effort rollback
+          fs.cpSync(movedStorage, liveStorageDir, { recursive: true });
+        } catch (rbErr) {
+          rollbackFailures.push(`storage_restore: ${rbErr instanceof Error ? rbErr.message : String(rbErr)}`);
         }
       }
     }
-    try {
-      if (fs.existsSync(stagedStorePath)) fs.unlinkSync(stagedStorePath);
-      if (fs.existsSync(stagedStorageDir)) fs.rmSync(stagedStorageDir, { recursive: true, force: true });
-    } catch {
-      // ignore cleanup error
+
+    for (const tmpPath of [stagedInitMarkerPath, stagedStorePath]) {
+      try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      } catch (cleanupErr) {
+        rollbackFailures.push(
+          `staging_cleanup(${path.basename(tmpPath)}): ${cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)}`
+        );
+      }
     }
+    try {
+      if (fs.existsSync(stagedStorageDir)) fs.rmSync(stagedStorageDir, { recursive: true, force: true });
+    } catch (cleanupErr) {
+      rollbackFailures.push(
+        `staging_cleanup(storage): ${cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)}`
+      );
+    }
+
+    if (rollbackFailures.length > 0) {
+      const origMsg = err instanceof Error ? err.message : String(err);
+      throw new Error(
+        `RESTORE_ROLLBACK_INCOMPLETE: Original commit error (${origMsg}); failed rollback operations: ${rollbackFailures.join('; ')}. Pre-restore snapshot preserved at ${preRestoreSnapshotDir ?? 'none'}.`,
+        { cause: err }
+      );
+    }
+
     throw err;
   } finally {
+    try {
+      if (fs.existsSync(stagedInitMarkerPath)) fs.unlinkSync(stagedInitMarkerPath);
+    } catch {
+      // ignore if already reported in catch
+    }
     if (lockHeld) {
       releaseDataDirProcessLock(targetDataDir);
     }

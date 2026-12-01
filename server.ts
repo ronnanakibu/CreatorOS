@@ -16,6 +16,7 @@ import type { HttpTransport } from './server/services/socialAdapters';
 import { startLocalWorkerLoop, stopLocalWorkerLoop } from './server/services/workerEngine';
 import {
   acquireDataDirProcessLock,
+  closePersistenceConnections,
   loadState,
   releaseDataDirProcessLock,
 } from './server/store/repository';
@@ -170,6 +171,7 @@ export async function createServerApp(
       server: { middlewareMode: true },
       appType: 'spa',
     });
+    app.locals.viteDevServer = true;
     app.use(vite.middlewares);
 
     // Express 4 SPA fallback for client routes
@@ -222,6 +224,7 @@ if (isDirectRun) {
         logStructured('info', 'server_shutting_down', { signal });
         stopLocalWorkerLoop();
         server.close(() => {
+          closePersistenceConnections();
           if (lockAcquired) {
             releaseDataDirProcessLock();
           }
@@ -230,6 +233,7 @@ if (isDirectRun) {
         });
         // Force exit fallback if open keep-alive sockets stall shutdown beyond 10s
         setTimeout(() => {
+          closePersistenceConnections();
           if (lockAcquired) {
             releaseDataDirProcessLock();
           }
@@ -241,6 +245,7 @@ if (isDirectRun) {
       process.on('SIGINT', () => gracefulShutdown('SIGINT'));
       process.on('exit', () => {
         stopLocalWorkerLoop();
+        closePersistenceConnections();
         if (lockAcquired) {
           releaseDataDirProcessLock();
         }
@@ -248,6 +253,7 @@ if (isDirectRun) {
     })
     .catch((err) => {
       stopLocalWorkerLoop();
+      closePersistenceConnections();
       if (lockAcquired) {
         releaseDataDirProcessLock();
       }
