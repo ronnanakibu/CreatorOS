@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import {
   CheckCircle2,
@@ -20,6 +20,8 @@ import type {
   AIProviderStatusSnapshot,
   AuditEvent,
   MigrationReport,
+  PlatformIntegrationSnapshot,
+  PlatformKey,
   Workspace,
   WorkspaceInvitation,
   WorkspaceQuotaConfig,
@@ -29,9 +31,9 @@ import type {
 import { AppShell } from '../components/AppShell';
 import { DualModeSwitch } from '../components/ModeToggle';
 import { useAuth } from '../context/AuthContext';
-import { apiRequest, ApiError, downloadAuthenticatedBlob } from '../lib/api';
+import { apiRequest, ApiError, downloadAuthenticatedBlob, getApiOrigin } from '../lib/api';
 
-type SettingsTab = 'modes' | 'team' | 'workspace';
+type SettingsTab = 'channel' | 'modes' | 'team' | 'workspace';
 
 interface MemberRow {
   workspaceId: string;
@@ -81,10 +83,25 @@ export function SettingsPage() {
     ? 'team'
     : location.pathname.includes('/workspace')
       ? 'workspace'
-      : 'modes';
+      : 'channel';
   const [tab, setTab] = useState<SettingsTab>(initialTab);
 
   const [aiStatus, setAiStatus] = useState<AIProviderStatusSnapshot | null>(null);
+  const [platforms, setPlatforms] = useState<PlatformIntegrationSnapshot[]>([]);
+  const [busyPlatform, setBusyPlatform] = useState<PlatformKey | null>(null);
+  const oauthPopupRef = useRef<Window | null>(null);
+
+  // Channel defaults (Mockup Screen 6)
+  const [defaultHashtags, setDefaultHashtags] = useState(
+    activeWorkspace?.defaults.defaultHashtags || ''
+  );
+  const [captionToneNotes, setCaptionToneNotes] = useState(
+    activeWorkspace?.defaults.captionToneNotes || ''
+  );
+  const [autoDeleteAfterPublish, setAutoDeleteAfterPublish] = useState(
+    Boolean(activeWorkspace?.defaults.autoDeleteAssetAfterPublish)
+  );
+  const [savingDefaults, setSavingDefaults] = useState(false);
   const [auditEvents, setAuditEvents] = useState<AuditEvent[]>([]);
   const [members, setMembers] = useState<MemberRow[]>([]);
   const [invitations, setInvitations] = useState<WorkspaceInvitation[]>([]);
@@ -140,7 +157,7 @@ export function SettingsPage() {
     setError(null);
     try {
       const [intRes, audRes, memRes, sessRes] = await Promise.all([
-        apiRequest<{ aiProvider: AIProviderStatusSnapshot }>(
+        apiRequest<{ aiProvider: AIProviderStatusSnapshot; platforms: PlatformIntegrationSnapshot[] }>(
           `/workspaces/${activeWorkspace.id}/integrations`
         ),
         apiRequest<{ events: AuditEvent[] }>(`/workspaces/${activeWorkspace.id}/audit`),
@@ -156,6 +173,10 @@ export function SettingsPage() {
         })),
       ]);
       setAiStatus(intRes.aiProvider);
+      setPlatforms(intRes.platforms || []);
+      setDefaultHashtags(activeWorkspace.defaults.defaultHashtags || '');
+      setCaptionToneNotes(activeWorkspace.defaults.captionToneNotes || '');
+      setAutoDeleteAfterPublish(Boolean(activeWorkspace.defaults.autoDeleteAssetAfterPublish));
       setAuditEvents(audRes.events);
       setCurrentRole(memRes.currentRole);
       setMembers(memRes.members);
@@ -455,55 +476,160 @@ export function SettingsPage() {
     }
   };
 
+  useEffect(() => {
+    const expectedOrigin = getApiOrigin();
+    const onMessage = (event: MessageEvent) => {
+      if (event.origin !== expectedOrigin) return;
+      if (oauthPopupRef.current && event.source !== oauthPopupRef.current) return;
+      if (event.data?.type === 'OAUTH_AUTH_SUCCESS') {
+        oauthPopupRef.current = null;
+        setNotice(`Akun ${String(event.data.platform || '').toUpperCase()} berhasil tersambung.`);
+        setError(null);
+        void loadAll();
+      } else if (event.data?.type === 'OAUTH_AUTH_ERROR') {
+        oauthPopupRef.current = null;
+        setError(event.data.message || 'Otorisasi OAuth gagal diselesaikan.');
+      }
+    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, [loadAll]);
+
+  const handleConnectPlatform = async (platform: PlatformKey) => {
+    if (!activeWorkspace) return;
+    setError(null);
+    setNotice(null);
+    setBusyPlatform(platform);
+    try {
+      const { url } = await apiRequest<{ url: string }>(
+        `/workspaces/${activeWorkspace.id}/integrations/${platform}/oauth/url`
+      );
+      const popup = window.open(url, `creator_os_oauth_${platform}`, 'width=600,height=720');
+      if (!popup) {
+        setError('Popup diblokir browser. Izinkan popup untuk menyambungkan akun.');
+      } else {
+        oauthPopupRef.current = popup;
+        setNotice(`Jendela otorisasi ${platform.toUpperCase()} dibuka. Selesaikan login di popup.`);
+      }
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Gagal memulai koneksi OAuth.');
+    } finally {
+      setBusyPlatform(null);
+    }
+  };
+
+  const handleDisconnectPlatform = async (platform: PlatformKey) => {
+    if (!activeWorkspace) return;
+    setError(null);
+    setNotice(null);
+    setBusyPlatform(platform);
+    try {
+      await apiRequest(`/workspaces/${activeWorkspace.id}/integrations/${platform}`, {
+        method: 'DELETE',
+      });
+      setNotice(`Koneksi ${platform.toUpperCase()} diputuskan.`);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Gagal memutuskan koneksi.');
+    } finally {
+      setBusyPlatform(null);
+    }
+  };
+
+  const handleSaveChannelDefaults = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeWorkspace) return;
+    setSavingDefaults(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await apiRequest<{ workspace: Workspace }>(
+        `/workspaces/${activeWorkspace.id}`,
+        {
+          method: 'PATCH',
+          body: {
+            defaults: {
+              defaultHashtags: defaultHashtags.trim(),
+              captionToneNotes: captionToneNotes.trim(),
+              autoDeleteAssetAfterPublish: autoDeleteAfterPublish,
+            },
+          },
+        }
+      );
+      updateActiveWorkspaceState(res.workspace);
+      setNotice('Bawaan channel berhasil disimpan.');
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Gagal menyimpan bawaan channel.');
+    } finally {
+      setSavingDefaults(false);
+    }
+  };
+
   const aiAvailable = Boolean(
     aiStatus?.configuredOnServer && aiStatus?.enabled && !aiStatus?.workspaceKillSwitchEnabled
   );
 
   return (
     <AppShell breadcrumbs={[{ label: 'Settings' }]}>
-      <div className="space-y-6">
+      <div className="space-y-6 max-w-4xl">
         <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
           <div>
-            <h1 className="font-display text-2xl lg:text-[28px] font-semibold text-[#F3F5F7]">
-              Settings, Operating Modes & Governance
+            <h1 className="font-display text-3xl lg:text-[34px] font-bold text-[#111A24] tracking-tight">
+              Settings
             </h1>
-            <p className="mt-1 text-sm text-[#A0AAB7]">
-              Independent operating modes, 5-role workspace RBAC, quotas, active sessions, backups, and audit logs.
+            <p className="mt-1 text-sm text-slate-600">
+              Akun tersambung, bawaan channel, batas AI, serta pengelolaan workspace & backup.
             </p>
           </div>
-          <div className="flex items-center gap-2 text-xs">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
             <Link
-              to="/connections"
-              className="px-3 py-1.5 rounded-lg bg-[#151A22] border border-[#2A3340] text-[#F3F5F7] hover:border-[#8B7CFF]"
+              to="/assets"
+              className="px-3 py-1.5 rounded-lg bg-white border border-slate-300 text-[#111A24] font-medium hover:border-[#2454D8]"
             >
-              Connected Accounts
+              Pustaka Video
+            </Link>
+            <Link
+              to="/calendar"
+              className="px-3 py-1.5 rounded-lg bg-white border border-slate-300 text-[#111A24] font-medium hover:border-[#2454D8]"
+            >
+              Kalender
+            </Link>
+            <Link
+              to="/comments"
+              className="px-3 py-1.5 rounded-lg bg-white border border-slate-300 text-[#111A24] font-medium hover:border-[#2454D8]"
+            >
+              Komentar
             </Link>
             <Link
               to="/channel-identity"
-              className="px-3 py-1.5 rounded-lg bg-[#151A22] border border-[#2A3340] text-[#F3F5F7] hover:border-[#8B7CFF]"
+              className="px-3 py-1.5 rounded-lg bg-white border border-slate-300 text-[#111A24] font-medium hover:border-[#2454D8]"
             >
-              Channel Identity
+              Identitas Channel
             </Link>
           </div>
         </div>
 
         {/* Tabs */}
-        <div className="flex items-center gap-1 overflow-x-auto pb-1 border-b border-[#2A3340]">
+        <div role="tablist" aria-label="Kategori pengaturan" className="flex items-center gap-1 overflow-x-auto pb-1 border-b border-slate-300">
           {(
             [
-              ['modes', 'Operating Modes & AI Boundary'],
-              ['team', `Team RBAC & Quotas (${members.length})`],
-              ['workspace', 'Workspace, Sessions & Backups'],
+              ['channel', 'Akun & Bawaan'],
+              ['modes', 'Mode & AI Companion'],
+              ['team', `Tim & Kuota (${members.length})`],
+              ['workspace', 'Workspace & Backup'],
             ] as const
           ).map(([key, label]) => (
             <button
               key={key}
               type="button"
+              role="tab"
+              aria-selected={tab === key}
               onClick={() => setTab(key)}
-              className={`px-3.5 py-2 text-xs font-medium rounded-t-lg whitespace-nowrap border-b-2 transition-colors ${
+              className={`px-3.5 py-2 text-xs font-semibold rounded-t-lg whitespace-nowrap border-b-2 transition-colors ${
                 tab === key
-                  ? 'border-[#8B7CFF] text-[#F3F5F7] bg-[#151A22]'
-                  : 'border-transparent text-[#A0AAB7] hover:text-[#F3F5F7]'
+                  ? 'border-[#2454D8] text-[#111A24] bg-white'
+                  : 'border-transparent text-slate-600 hover:text-[#111A24]'
               }`}
             >
               {label}
@@ -512,19 +638,144 @@ export function SettingsPage() {
         </div>
 
         {error && (
-          <div role="alert" className="p-3.5 rounded-lg bg-[#2A161A] border border-[#F87171]/40 text-sm text-[#FCA5A5]">
+          <div role="alert" className="p-3.5 rounded-xl bg-[#FEF2F2] border border-[#FECACA] text-sm text-[#B91C1C]">
             {error}
           </div>
         )}
 
         {notice && (
-          <div role="status" className="p-3.5 rounded-lg bg-[#14241B] border border-[#4ADE80]/40 text-sm text-[#86EFAC]">
+          <div role="status" className="p-3.5 rounded-xl bg-[#ECFDF5] border border-[#BBF7D0] text-sm text-[#15803D]">
             {notice}
           </div>
         )}
 
         {loading ? (
-          <div className="h-60 rounded-xl bg-[#151A22] border border-[#2A3340] animate-pulse" />
+          <div className="h-60 rounded-xl bg-white/70 border border-slate-200 animate-pulse" />
+        ) : tab === 'channel' ? (
+          <div className="space-y-10">
+            {/* Akun tersambung (Mockup Screen 6) */}
+            <section className="space-y-3">
+              <div className="flex items-baseline justify-between border-b-2 border-[#111A24] pb-2">
+                <h2 className="font-display text-base font-bold text-[#111A24]">Akun tersambung</h2>
+                <Link to="/connections" className="text-xs font-semibold text-[#2454D8] hover:underline">
+                  Detail OAuth & Callback →
+                </Link>
+              </div>
+              <div className="divide-y divide-slate-300 border-b border-slate-300">
+                {(['youtube', 'instagram', 'tiktok'] as PlatformKey[]).map((key) => {
+                  const snap = platforms.find((p) => p.platform === key);
+                  const connected = snap?.connectionStatus === 'CONNECTED';
+                  const name = key === 'youtube' ? 'YouTube' : key === 'instagram' ? 'Instagram' : 'TikTok';
+                  const subText = connected
+                    ? key === 'tiktok' && !snap?.directPostEnabled
+                      ? 'Masuk draft lewat API'
+                      : 'Upload dikirim lewat API'
+                    : snap?.serverCredentialsConfigured
+                      ? 'Belum tersambung — mode manual aktif'
+                      : 'Kredensial server belum diatur — mode manual aktif';
+
+                  return (
+                    <div key={key} className="py-4 flex items-center justify-between gap-4">
+                      <div className="flex items-start gap-8 sm:gap-14 min-w-0">
+                        <span className="text-sm font-bold text-[#111A24] w-24 shrink-0">{name}</span>
+                        <div className="min-w-0">
+                          <p className={`text-sm font-semibold ${connected ? 'text-[#15803D]' : 'text-slate-600'}`}>
+                            {connected ? 'Tersambung' : 'Belum tersambung'}
+                            {snap?.accountHandle ? ` (${snap.accountHandle})` : ''}
+                          </p>
+                          <p className="text-xs text-slate-600 mt-0.5">{subText}</p>
+                        </div>
+                      </div>
+
+                      {connected ? (
+                        <button
+                          type="button"
+                          disabled={busyPlatform === key}
+                          onClick={() => void handleDisconnectPlatform(key)}
+                          className="px-4 py-2 rounded-lg border border-slate-400 bg-white/80 hover:bg-white text-xs font-semibold text-[#111A24] shrink-0"
+                        >
+                          Putuskan
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={busyPlatform === key || !snap?.serverCredentialsConfigured}
+                          onClick={() => void handleConnectPlatform(key)}
+                          className="px-4 py-2 rounded-lg border border-slate-400 bg-white/80 hover:bg-white disabled:opacity-50 text-xs font-semibold text-[#111A24] shrink-0"
+                        >
+                          {snap?.serverCredentialsConfigured ? 'Hubungkan' : 'Manual'}
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+
+            {/* Bawaan channel (Mockup Screen 6) */}
+            <form onSubmit={handleSaveChannelDefaults} className="space-y-4">
+              <div className="border-b-2 border-[#111A24] pb-2">
+                <h2 className="font-display text-base font-bold text-[#111A24]">Bawaan channel</h2>
+              </div>
+
+              <div className="space-y-4">
+                <div>
+                  <label htmlFor="set-def-hashtags" className="block text-xs font-bold text-[#111A24] mb-1.5">
+                    Tagar bawaan
+                  </label>
+                  <input
+                    id="set-def-hashtags"
+                    type="text"
+                    value={defaultHashtags}
+                    onChange={(e) => setDefaultHashtags(e.target.value)}
+                    placeholder="#teknologi #penjelasan"
+                    className="w-full px-3.5 py-2.5 rounded-lg border border-slate-300 bg-white text-sm text-[#111A24]"
+                  />
+                </div>
+
+                <div>
+                  <label htmlFor="set-def-tone" className="block text-xs font-bold text-[#111A24] mb-1.5">
+                    Gaya bahasa untuk caption
+                  </label>
+                  <textarea
+                    id="set-def-tone"
+                    rows={3}
+                    value={captionToneNotes}
+                    onChange={(e) => setCaptionToneNotes(e.target.value)}
+                    placeholder="Santai, jelas, satu ide per kalimat."
+                    className="w-full px-3.5 py-2.5 rounded-lg border border-slate-300 bg-white text-sm text-[#111A24]"
+                  />
+                </div>
+
+                <label className="inline-flex items-center gap-2.5 text-sm text-[#111A24] cursor-pointer min-h-[40px]">
+                  <input
+                    type="checkbox"
+                    checked={autoDeleteAfterPublish}
+                    onChange={(e) => setAutoDeleteAfterPublish(e.target.checked)}
+                    className="w-4 h-4 rounded accent-[#2454D8]"
+                  />
+                  <span>Hapus file video dari server setelah semua platform selesai</span>
+                </label>
+              </div>
+
+              <div className="pt-2 flex flex-wrap items-center justify-between gap-3">
+                <p className="text-xs text-slate-600">
+                  AI Companion:{' '}
+                  <span className="font-semibold text-[#111A24]">
+                    {aiAvailable ? `${aiStatus?.providerName || 'Aktif'}` : 'Nonaktif / fallback aturan lokal'}
+                  </span>
+                </p>
+
+                <button
+                  type="submit"
+                  disabled={savingDefaults}
+                  className="px-5 py-2.5 rounded-lg bg-[#2454D8] hover:bg-[#1D46B8] text-white text-xs font-bold disabled:opacity-50"
+                >
+                  {savingDefaults ? 'Menyimpan...' : 'Simpan bawaan'}
+                </button>
+              </div>
+            </form>
+          </div>
         ) : tab === 'modes' ? (
           <div className="space-y-6">
             {/* Four Independent Operating Modes */}

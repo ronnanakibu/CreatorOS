@@ -20,8 +20,8 @@ function RequireAuth({ children }: { children: React.ReactNode }) {
   const { user, activeWorkspace, initializing } = useAuth();
   if (initializing) {
     return (
-      <div className="min-h-screen bg-[#0D1015] text-[#A0AAB7] flex items-center justify-center text-sm">
-        Restoring Creator OS session...
+      <div className="min-h-screen bg-[#DDE3EA] text-[#475569] flex items-center justify-center text-sm font-medium">
+        Memuat CreatorOS...
       </div>
     );
   }
@@ -35,8 +35,8 @@ function PublicOnlyLogin() {
   const { user, activeWorkspace, initializing } = useAuth();
   if (initializing) {
     return (
-      <div className="min-h-screen bg-[#0D1015] text-[#A0AAB7] flex items-center justify-center text-sm">
-        Checking Creator OS session...
+      <div className="min-h-screen bg-[#DDE3EA] text-[#475569] flex items-center justify-center text-sm font-medium">
+        Memeriksa sesi CreatorOS...
       </div>
     );
   }

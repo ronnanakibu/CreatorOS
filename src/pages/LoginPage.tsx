@@ -92,53 +92,51 @@ export function LoginPage() {
   };
 
   return (
-    <div className="min-h-screen bg-[#0D1015] text-[#F3F5F7] flex flex-col lg:flex-row">
+    <div className="min-h-screen bg-[#DDE3EA] text-[#111A24] flex flex-col lg:flex-row">
       {/* Left Editorial Brief Column */}
-      <div className="lg:w-[46%] xl:w-[44%] border-b lg:border-b-0 lg:border-r border-[#2A3340] bg-[#11151C] p-8 lg:p-14 flex flex-col justify-between">
+      <div className="lg:w-[46%] xl:w-[44%] border-b lg:border-b-0 lg:border-r border-slate-800 bg-[#111A24] text-white p-8 lg:p-14 flex flex-col justify-between">
         <div>
-          <BrandMark size={32} />
-          <h1 className="mt-10 font-display text-3xl lg:text-4xl font-semibold leading-tight text-[#F3F5F7] max-w-md">
-            Editorial production workspace for knowledge creators.
+          <BrandMark size={30} variant="on-dark" />
+          <h1 className="mt-10 font-display text-3xl lg:text-4xl font-bold leading-tight text-white max-w-md">
+            Dashboard editorial untuk channel knowledge explained.
           </h1>
-          <p className="mt-4 text-sm lg:text-base text-[#A0AAB7] leading-relaxed max-w-md">
-            Take every short-form explainer from raw idea and cited research through beat-based scripts,
-            storyboards, private video uploads, platform-specific metadata, and manual publishing handoffs.
+          <p className="mt-4 text-sm lg:text-base text-slate-300 leading-relaxed max-w-md">
+            Kelola ide, Fact Ledger, naskah per adegan, upload video, metadata per platform, hingga kurva retensi dalam satu ruang kerja.
           </p>
 
-          <div className="mt-10 space-y-4 border-t border-[#2A3340] pt-8 max-w-md">
+          <div className="mt-10 space-y-4 border-t border-slate-800 pt-8 max-w-md">
             <div className="flex items-start gap-3">
-              <CheckCircle2 className="w-4 h-4 text-[#C8F36A] mt-0.5 shrink-0" />
-              <p className="text-sm text-[#A0AAB7]">
-                <span className="text-[#F3F5F7] font-medium">Manual-First workflow active:</span>{' '}
-                Full ideation, research vault, 8-beat scripting, storyboard timing, private MP4 upload,
-                and ZIP handoff export work immediately with zero API keys.
+              <CheckCircle2 className="w-4 h-4 text-[#F2B729] mt-0.5 shrink-0" />
+              <p className="text-sm text-slate-300">
+                <span className="text-white font-semibold">Fact Ledger menjaga akurasi:</span>{' '}
+                Klaim yang belum dibaca dan diverifikasi sumbernya otomatis menahan publish.
               </p>
             </div>
             <div className="flex items-start gap-3">
-              <Lock className="w-4 h-4 text-[#8B7CFF] mt-0.5 shrink-0" />
-              <p className="text-sm text-[#A0AAB7]">
-                <span className="text-[#F3F5F7] font-medium">AI Gateway & Official Social APIs locked:</span>{' '}
-                Explicitly disabled until configured on the server in later phases. Zero outbound model or social calls.
+              <Lock className="w-4 h-4 text-[#60A5FA] mt-0.5 shrink-0" />
+              <p className="text-sm text-slate-300">
+                <span className="text-white font-semibold">API resmi & mode manual:</span>{' '}
+                Upload langsung ke YouTube & Instagram atau draft TikTok, plus paket ZIP manual kapan saja.
               </p>
             </div>
             <div className="flex items-start gap-3">
-              <ShieldCheck className="w-4 h-4 text-[#A0AAB7] mt-0.5 shrink-0" />
-              <p className="text-sm text-[#A0AAB7]">
-                <span className="text-[#F3F5F7] font-medium">Strict workspace isolation:</span>{' '}
-                Server-verified accounts, private signed media URLs, and durable local persistence.
+              <ShieldCheck className="w-4 h-4 text-slate-400 mt-0.5 shrink-0" />
+              <p className="text-sm text-slate-300">
+                <span className="text-white font-semibold">Privasi & persistensi lokal:</span>{' '}
+                Akun terverifikasi di server dengan penyimpanan SQLite lokal dan media privat.
               </p>
             </div>
           </div>
         </div>
 
-        <div className="mt-10 pt-6 border-t border-[#2A3340] text-xs text-[#707C8C]">
-          Initial Channels: YouTube Shorts · Instagram Reels · TikTok
+        <div className="mt-10 pt-6 border-t border-slate-800 text-xs text-slate-400">
+          Platform: YouTube Shorts · Instagram Reels · TikTok
         </div>
       </div>
 
       {/* Right Authentication Column */}
       <div className="flex-1 flex items-center justify-center p-6 sm:p-10 lg:p-14">
-        <div className="w-full max-w-md space-y-6">
+        <div className="w-full max-w-md bg-white rounded-2xl border border-slate-200 p-7 sm:p-8 shadow-sm space-y-6 cos-editorial-root">
           <div className="flex items-center justify-between gap-4">
             <h2 className="font-display text-2xl font-semibold text-[#F3F5F7]">
               {mode === 'register' && authConfig.registrationEnabled
