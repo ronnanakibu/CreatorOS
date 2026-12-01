@@ -250,7 +250,10 @@ export function createRateLimiter(options: {
   };
 }
 
-export function buildContentSecurityPolicy(scriptNonce?: string): string {
+export function buildContentSecurityPolicy(
+  scriptNonce?: string,
+  options: { viteDevServer?: boolean } = {}
+): string {
   const configuredFrameAncestors = (process.env.ALLOWED_FRAME_ANCESTORS || '')
     .split(/[\s,]+/)
     .map((s) => s.trim())
@@ -266,7 +269,7 @@ export function buildContentSecurityPolicy(scriptNonce?: string): string {
         : "'self' https://aistudio.google.com https://*.google.com";
 
   // Production SPA has zero inline scripts; OAuth callback uses a per-request cryptographic nonce.
-  const scriptSrc = scriptNonce ? `script-src 'self' 'nonce-${scriptNonce}'` : "script-src 'self'";
+  let scriptSrc = scriptNonce ? `script-src 'self' 'nonce-${scriptNonce}'` : "script-src 'self'";
   let apiOriginExtra = '';
   const rawApiUrl = process.env.API_URL?.trim();
   if (rawApiUrl) {
@@ -276,6 +279,15 @@ export function buildContentSecurityPolicy(scriptNonce?: string): string {
       // ignore malformed API_URL here; validated at startup
     }
   }
+  let connectSrc = `connect-src 'self'${apiOriginExtra}`;
+
+  // The Vite dev middleware injects an inline React Refresh preamble and opens its own HMR
+  // websocket. Without these two allowances the dev UI renders a blank page.
+  // Never enabled for nonce responses (OAuth callback) or in production.
+  if (options.viteDevServer && !scriptNonce && process.env.NODE_ENV !== 'production') {
+    scriptSrc = "script-src 'self' 'unsafe-inline'";
+    connectSrc = `connect-src 'self'${apiOriginExtra} ws://localhost:* ws://127.0.0.1:*`;
+  }
 
   return [
     "default-src 'self'",
@@ -284,7 +296,7 @@ export function buildContentSecurityPolicy(scriptNonce?: string): string {
     "font-src 'self' https://fonts.gstatic.com data:",
     "img-src 'self' data: blob: https:",
     `media-src 'self' blob:${apiOriginExtra}`,
-    `connect-src 'self'${apiOriginExtra}`,
+    connectSrc,
     "object-src 'none'",
     "base-uri 'self'",
     "form-action 'self'",
@@ -296,7 +308,12 @@ export function securityHeadersMiddleware(req: Request, res: Response, next: Nex
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
-  res.setHeader('Content-Security-Policy', buildContentSecurityPolicy());
+  res.setHeader(
+    'Content-Security-Policy',
+    buildContentSecurityPolicy(undefined, {
+      viteDevServer: req.app.locals.viteDevServer === true,
+    })
+  );
 
   if (req.path.startsWith('/api/')) {
     res.setHeader('Cache-Control', 'no-store');

@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { buildContentSecurityPolicy } from '../middleware/security';
 import {
   applyManualMetadataEdit,
   buildHandoffDocuments,
@@ -209,4 +210,27 @@ test('buildHandoffDocuments produces human-readable TXT, MD, JSON, and manual ch
   assert.match(docs.checklistTxt, /Confirm Manual Publication/);
   const parsedJson = JSON.parse(docs.metadataJson);
   assert.equal(parsedJson.publicationMethod, 'MANUAL');
+});
+
+test('CSP relaxes only for the Vite dev server, never for production or nonce responses', () => {
+  const previousEnv = process.env.NODE_ENV;
+  try {
+    process.env.NODE_ENV = 'development';
+    const dev = buildContentSecurityPolicy(undefined, { viteDevServer: true });
+    assert.ok(dev.includes("script-src 'self' 'unsafe-inline'"));
+    assert.ok(dev.includes("connect-src 'self'"));
+    assert.ok(dev.includes('ws://localhost:* ws://127.0.0.1:*'));
+
+    const nonce = buildContentSecurityPolicy('abc', { viteDevServer: true });
+    assert.ok(nonce.includes("script-src 'self' 'nonce-abc'"));
+    assert.equal(nonce.includes("script-src 'self' 'unsafe-inline'"), false);
+
+    process.env.NODE_ENV = 'production';
+    const prod = buildContentSecurityPolicy(undefined, { viteDevServer: true });
+    assert.equal(prod, buildContentSecurityPolicy());
+    assert.equal(prod.includes('ws://'), false);
+  } finally {
+    if (previousEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = previousEnv;
+  }
 });
