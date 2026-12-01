@@ -173,11 +173,11 @@ export function validateProductionConfig(
     }
   }
 
-  // Validate active drivers — v2.4 personal single-instance release strictly enforces json + local + local worker
+  // Validate active drivers — v2.4+ personal single-instance release supports json or sqlite + local storage + local worker
   const persistenceDriver = (env.PERSISTENCE_DRIVER || 'json').trim().toLowerCase();
-  if (persistenceDriver !== 'json') {
+  if (persistenceDriver !== 'json' && persistenceDriver !== 'sqlite') {
     errors.push(
-      `PERSISTENCE_DRIVER="${persistenceDriver}" is not supported in this single-instance personal release. Set PERSISTENCE_DRIVER=json on a durable mounted DATA_DIR volume.`
+      `PERSISTENCE_DRIVER="${persistenceDriver}" is not supported in this single-instance personal release. Set PERSISTENCE_DRIVER=json or PERSISTENCE_DRIVER=sqlite on a durable mounted DATA_DIR volume.`
     );
   }
 

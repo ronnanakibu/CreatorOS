@@ -39,6 +39,7 @@ COPY --from=builder --chown=1001:1001 /app/node_modules ./node_modules
 COPY --from=builder --chown=1001:1001 /app/dist ./dist
 COPY --from=builder --chown=1001:1001 /app/server ./server
 COPY --from=builder --chown=1001:1001 /app/shared ./shared
+COPY --from=builder --chown=1001:1001 /app/migrations ./migrations
 COPY --from=builder --chown=1001:1001 /app/scripts ./scripts
 COPY --from=builder --chown=1001:1001 /app/server.ts ./server.ts
 COPY --from=builder --chown=1001:1001 /app/tsconfig.json ./tsconfig.json

@@ -176,7 +176,7 @@ export async function getReadinessReport(): Promise<{
   ready: boolean;
   version: string;
   persistence: {
-    driver: 'json' | 'postgres';
+    driver: 'json' | 'sqlite' | 'postgres';
     ready: boolean;
     schemaVersion: number | null;
     workspacesCount: number;
@@ -202,16 +202,19 @@ export async function getReadinessReport(): Promise<{
   timestamp: string;
 }> {
   const rawDriver = (process.env.PERSISTENCE_DRIVER || 'json').trim().toLowerCase();
-  const driver = rawDriver === 'json' ? ('json' as const) : (rawDriver as 'postgres' | 'json');
+  const driver =
+    rawDriver === 'json' || rawDriver === 'sqlite'
+      ? (rawDriver as 'json' | 'sqlite')
+      : (rawDriver as 'postgres' | 'json' | 'sqlite');
 
   let persistenceReady = false;
   let schemaVersion: number | null = null;
   let workspacesCount = 0;
   let persistenceDetail = '';
 
-  if (driver !== 'json') {
+  if (driver !== 'json' && driver !== 'sqlite') {
     persistenceReady = false;
-    persistenceDetail = `PERSISTENCE_DRIVER="${driver}" is unsupported in personal single-instance mode (use PERSISTENCE_DRIVER=json).`;
+    persistenceDetail = `PERSISTENCE_DRIVER="${driver}" is unsupported in personal single-instance mode (use PERSISTENCE_DRIVER=json or PERSISTENCE_DRIVER=sqlite).`;
   } else {
     try {
       const dataDir = getDataDir();
@@ -224,12 +227,21 @@ export async function getReadinessReport(): Promise<{
       safeUnlink(probeDst);
 
       const st = loadState();
-      const storePath = getStorePath();
-      fs.accessSync(storePath, fs.constants.R_OK | fs.constants.W_OK);
-      persistenceReady = true;
-      schemaVersion = st.schemaVersion;
-      workspacesCount = st.workspaces.length;
-      persistenceDetail = `Local JSON store readable/writable with atomic rename verified in ${dataDir}.`;
+      if (driver === 'sqlite') {
+        const dbPath = path.join(path.resolve(dataDir), 'creator-os.db');
+        fs.accessSync(dbPath, fs.constants.R_OK | fs.constants.W_OK);
+        persistenceReady = true;
+        schemaVersion = st.schemaVersion;
+        workspacesCount = st.workspaces.length;
+        persistenceDetail = `SQLite store readable/writable in ${dataDir}.`;
+      } else {
+        const storePath = getStorePath();
+        fs.accessSync(storePath, fs.constants.R_OK | fs.constants.W_OK);
+        persistenceReady = true;
+        schemaVersion = st.schemaVersion;
+        workspacesCount = st.workspaces.length;
+        persistenceDetail = `Local JSON store readable/writable with atomic rename verified in ${dataDir}.`;
+      }
     } catch (err) {
       persistenceReady = false;
       persistenceDetail = err instanceof Error ? err.message : 'Local store unavailable.';
